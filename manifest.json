@@ -1,9 +1,9 @@
 {
 	"id": "lss-atlas-bridge",
 	"name": "LSS → Atlas Bridge",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"minAppVersion": "1.8.7",
-	"description": "Мост: подключает SSE-поток комнаты Long Story Short (Vortex), публикует броски (roll/spell.cast) игрокам AtlasVTT через tableChat.post(). Версия 0.2.0: AoE-заклинания, лечение и проверки/спасброски LSS → Atlas Combat Companion.",
+	"description": "Мост: подключает SSE-поток комнаты Long Story Short (Vortex), публикует броски (roll/spell.cast) игрокам AtlasVTT через tableChat.post(). Версия 0.3.0: внешние броски (мост бросает костями Atlas), AoE, лечение и спасы LSS → Atlas Combat Companion.",
 	"author": "HarrowedSpectre",
 	"isDesktopOnly": true
 }

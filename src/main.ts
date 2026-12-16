@@ -7,8 +7,8 @@ const REDIRECT_URI = "https://HarrowedSpectre.github.io/atlas-lss-bridge/callbac
 /** Протокол obsidian://, который открывает статическая страница-калбэк */
 const OBSIDIAN_URI = "lss-atlas-bridge";
 
-const SSE_URL = (roomId: string) =>
-	`${API_BASE}/character-api/v1/rooms/${roomId}/events`;
+const SSE_URL = (roomId: string, rollExecutor?: string) =>
+	`${API_BASE}/character-api/v1/rooms/${roomId}/events${rollExecutor ? `?rollExecutor=${rollExecutor}` : ""}`;
 
 interface LSSSettings {
 	clientId: string;
@@ -33,6 +33,9 @@ interface LSSSettings {
 	rollMode: "both" | "atlas" | "lss";
 	aoeDc: Record<string, number>; // DC по нормализованному имени заклинания
 	aoeDcDefault: number;          // фолбэк, если точного DC в настройках нет
+	// Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает результат.
+	rollExecutorId: string;   // стабильный id исполнителя (сохраняется между переподключениями)
+	rollExecEnabled: boolean; // мост является исполнителем бросков (по умолчанию выключено)
 }
 
 const DEFAULT_SETTINGS: LSSSettings = {
@@ -51,6 +54,8 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	rollMode: "both",
 	aoeDc: {},
 	aoeDcDefault: 15,
+	rollExecutorId: "",
+	rollExecEnabled: false,
 };
 
 // ---- типы LSS Character API (упрощённо) ----
@@ -368,6 +373,9 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	private ribbonEl: HTMLElement | null = null;
 	private notifyTimer: number | null = null;
 	private connected = false;
+	// ---- внешние броски (rollExecutor) ----
+	executorReady = false; // подтвердил ли LSS готовность исполнителя (публичный: меняется в логе настроек)
+	private rollResults = new Map<string, { faces?: number[]; seed?: number }>(); // requestId → результат (дедуп)
 
 	/** Добавить строку во внутренний лог (и продублировать в консоль для отладки). */
 	log(text: string) {
@@ -495,8 +503,11 @@ export default class LssAtlasBridgePlugin extends Plugin {
 
 	private async runStream(roomId: string, token: string, signal: AbortSignal) {
 		this.setStatus("Подключение…");
+		const rollExec = this.settings.rollExecEnabled
+			? this.ensureRollExecutorId()
+			: undefined;
 		try {
-			for await (const msg of readSSE(SSE_URL(roomId), token, signal)) {
+			for await (const msg of readSSE(SSE_URL(roomId, rollExec), token, signal)) {
 				if (this.stopped || signal.aborted) break;
 				if (msg.event === "heartbeat") continue;
 				if (msg.event === "roster") {
@@ -513,6 +524,14 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				}
 				if (msg.event === "spell.cast") {
 					this.onSpellCast(msg.data);
+					continue;
+				}
+				if (msg.event === "roll.executor") {
+					this.onRollExecutor(msg.data);
+					continue;
+				}
+				if (msg.event === "roll.request") {
+					this.onRollRequest(msg.data);
 					continue;
 				}
 			}
@@ -666,6 +685,123 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			this.bridgeToCC(char, formula, notation, total, kind, title, d20sFromParts(rec?.parts));
 		} catch (e) {
 			console.warn("[LSS-Atlas] roll parse error", e);
+		}
+	}
+
+	/** Стабильный id исполнителя: генерируем при первом включении и сохраняем в настройках. */
+	ensureRollExecutorId(): string {
+		if (!this.settings.rollExecutorId) {
+			this.settings.rollExecutorId =
+				"lss-atlas-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+			void this.saveSettings();
+		}
+		return this.settings.rollExecutorId;
+	}
+
+	/** roll.executor — подтверждение готовности/занятости исполнителя. */
+	private onRollExecutor(data: string) {
+		try {
+			const evt = JSON.parse(data) as { enabled?: boolean; code?: string };
+			if (evt.enabled) {
+				this.executorReady = true;
+				this.log("Внешние броски: исполнитель готов — игроки могут включить «Управление бросками» в листе.");
+			} else if (evt.code === "busy") {
+				this.executorReady = false;
+				this.log("Внешние броски: в комнате уже есть другой исполнитель (busy). Мост продолжает как обычный мост.");
+			} else {
+				this.executorReady = false;
+			}
+		} catch (e) {
+			console.warn("[LSS-Atlas] roll.executor parse error", e);
+		}
+	}
+
+	/** roll.request — LSS просит выполнить бросок: бросаем костями Atlas и возвращаем грани. */
+	private onRollRequest(data: string) {
+		try {
+			const req = JSON.parse(data) as {
+				requestId: string;
+				characterId: string;
+				formula: string;
+				expiresAt: string;
+				title?: string;
+				intent?: "normal" | "advantage" | "disadvantage";
+			};
+			if (!req.requestId || !req.characterId || !req.formula) return;
+			// Дедупликация: при повторной доставке того же requestId возвращаем тот же результат, не бросаем заново.
+			const cached = this.rollResults.get(req.requestId);
+			if (cached) {
+				void this.answerRollRequest(req, cached);
+				return;
+			}
+			const char = this.roster.get(req.characterId) ?? req.title ?? req.characterId;
+			const view = getAtlasView(this.app);
+			const dice = view?.serviceManager?.getToolController?.()?.getDiceTool?.();
+			if (!dice?.rollDice) {
+				this.log(`Внешний бросок: нет DiceTool Atlas, запрос отклонён (${req.formula})`);
+				return;
+			}
+			const label = req.title ? `${char} ${req.title}`.trim() : char;
+			try {
+				const r = dice.rollDice(req.formula, {
+					type: "statblock",
+					acc: true,
+					tokenName: char,
+					abilityName: label,
+				});
+				if (!r || typeof r.total !== "number") {
+					this.log(`Внешний бросок: Atlas не вернул результат (${req.formula})`);
+					return;
+				}
+				const faces = (r.rolls ?? [])
+					.map((x) => (typeof x === "number" ? x : (x as { value?: number; result?: number }).value ?? (x as { value?: number; result?: number }).result))
+					.filter((x): x is number => typeof x === "number");
+				const result = { faces: faces.length ? faces : undefined };
+				// Возвращаем результат в LSS.
+				void this.answerRollRequest(req, result);
+				// Кэшируем для дедупликации повторов.
+				if (faces.length) this.rollResults.set(req.requestId, { faces });
+				if (this.rollResults.size > 500) this.rollResults = new Map([...this.rollResults].slice(-250));
+				this.log(`Внешний бросок: ${char} — ${req.formula} = ${r.total} (faces ${faces.join(",")})`);
+				this.post(`🎲 ${char}: ${req.title ?? "Бросок"} — ${req.formula} = ${r.total}`);
+			} catch (e) {
+				console.warn("[LSS-Atlas] roll.request parse error", e);
+			}
+		} catch (e) {
+			console.warn("[LSS-Atlas] roll.request parse error", e);
+		}
+	}
+
+	/** Ответить в LSS на запрос внешнего броска (POST dice.result.record). */
+	private async answerRollRequest(
+		req: { requestId: string; characterId: string },
+		result: { faces?: number[]; seed?: number },
+	) {
+		try {
+			const token = this.settings.manualToken || this.settings.accessToken;
+			const roomId = this.settings.manualRoomId || this.settings.roomId;
+			if (!token || !roomId) return;
+			const body = {
+				requestId: req.requestId,
+				action: {
+					type: "dice.result.record",
+					rollRequestId: req.requestId,
+					...(result.faces ? { faces: result.faces } : {}),
+					...(result.seed != null ? { seed: result.seed } : {}),
+				},
+			};
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${roomId}/characters/${req.characterId}/commands`,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${token}`,
+				},
+				body: JSON.stringify(body),
+			});
+			if (res.status >= 300) this.log(`Внешний бросок: отклонён (${res.status})`);
+		} catch (e) {
+			this.log(`Внешний бросок: ошибка ответа — ${String(e)}`);
 		}
 	}
 
@@ -955,7 +1091,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			response_type: "code",
 			client_id: clientId,
 			redirect_uri: REDIRECT_URI,
-			scope: "room:read",
+			scope: "room:read room:command",
 			state,
 			code_challenge: challenge,
 			code_challenge_method: "S256",
@@ -1251,6 +1387,35 @@ class LssSettingTab extends PluginSettingTab {
 						this.plugin.syncLssModeToCC();
 					}),
 			);
+
+		// Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает результат.
+		const extRollSetting = new Setting(containerEl)
+			.setName("Внешние броски (мост бросает костями Atlas)")
+			.setDesc(
+				"Когда включено, лист LSS отдаёт броски мосту: мост бросает их костями Atlas и возвращает результат в лист " +
+				"(нужен scope room:command, см. OAuth; игроки должны включить «Управление бросками»). " +
+				"Переподключение выполняется автоматически.",
+			)
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.rollExecEnabled)
+					.onChange(async (v) => {
+						this.plugin.settings.rollExecEnabled = v;
+						if (v) this.plugin.ensureRollExecutorId();
+						await this.plugin.saveSettings();
+						extRollSetting.setDesc(
+							v
+								? "Включено. Переподключитесь к комнате и отметьте мост в листе как исполнителя бросков."
+								: "Выключено. LSS бросает сам, мост работает как обычный мост.",
+						);
+						void this.plugin.connect();
+					}),
+			);
+		extRollSetting.setDesc(
+			this.plugin.settings.rollExecEnabled
+				? "Включено. Переподключитесь к комнате и отметьте мост в листе как исполнителя бросков."
+				: "Выключено. LSS бросает сам, мост работает как обычный мост.",
+		);
 
 		new Setting(containerEl)
 			.setName("Автоподключение")
