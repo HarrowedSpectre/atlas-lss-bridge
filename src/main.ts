@@ -4,6 +4,8 @@ const API_BASE = "https://api.longstoryshort.app";
 const AUTH_URL = "https://longstoryshort.app/oauth/authorize/";
 /** Полный адрес: https://HarrowedSpectre.github.io/atlas-lss-bridge/callback/ */
 const REDIRECT_URI = "https://HarrowedSpectre.github.io/atlas-lss-bridge/callback/";
+/** Захардкоженный client_id (регистрируется в LSS у @shakusky). */
+const LSS_CLIENT_ID = "atlas-lss-bridge";
 /** Протокол obsidian://, который открывает статическая страница-калбэк */
 const OBSIDIAN_URI = "lss-atlas-bridge";
 
@@ -97,9 +99,11 @@ interface RoomRoll {
 	display?: { title?: string; kindLabel?: string; isCritHit?: boolean };
 }
 
-/** Элемент разложения броска LSS (record.parts): кубик/оператор/число */
+/** Элемент разложения броска LSS (record.parts): кубик/оператор/число.
+ *  Для заклинаний кубик может нести массив выпавших граней в `faces[].value`
+ *  и итог группы в `value`; для бросков атаки `value` — отдельное значение кубика. */
 type RollPart =
-	| { type: "dice"; notation: string; value: number }
+	| { type: "dice"; notation: string; value: number; sides?: number; faces?: ReadonlyArray<{ value?: number; initial?: number; sides?: number; kept?: boolean }> }
 	| { type: "op"; op: string }
 	| { type: "number"; value: number }
 	| { type?: string; value?: number; op?: string };
@@ -221,6 +225,28 @@ function formatRollParts(parts: RollPart[] | undefined, total: number): string {
 	return `${clean.join(" ").replace(/\+ \+/g, "+").replace(/\s+/g, " ")} = ${total}`;
 }
 
+/** Значения всех брошенных кубиков из разложения LSS в порядке их появления (для синхронизации визуала Atlas).
+ *  Учитывает оба формата LSS: одиночный кубик (value — грань) и группу из NdX заклинания
+ *  (faces[].value — фактические грани, value — их сумма). */
+function facesFromParts(parts: RollPart[] | undefined): number[] {
+	if (!parts) return [];
+	const faces: number[] = [];
+	for (const p of parts) {
+		if (p.type !== "dice") continue;
+		const dice = p as Extract<RollPart, { type: "dice" }>;
+		if (Array.isArray(dice.faces) && dice.faces.length > 0) {
+			// заклинание: группы с отдельными гранями
+			for (const f of dice.faces) {
+				if (typeof f.value === "number") faces.push(f.value);
+			}
+		} else if (typeof dice.value === "number") {
+			// одиночный кубик (бросок атаки/спасброса)
+			faces.push(dice.value);
+		}
+	}
+	return faces;
+}
+
 /** Значения всех брошенных d20 из разложения (для наты при преимуществе/помехе). */
 function d20sFromParts(parts: RollPart[] | undefined): number[] {
 	if (!parts) return [];
@@ -241,25 +267,6 @@ function lssNat(d20s: number[], notation: string, total: number): number | null 
 		return d20s[d20s.length - 1];
 	}
 	return total <= 20 ? total : null;
-}
-
-function rollModeDesc(mode: "both" | "atlas" | "lss" | "external"): string {
-	const opts: Record<string, string> = {
-		both:
-			"Кубики Atlas бросаются честно, а в подписи показывается истинный результат LSS. " +
-			"Плюс: видно и кубики, и точное значение из партии; минусы: на карте два числа (кубики и LSS) могут не совпадать.",
-		atlas:
-			"Бросаются только кубики Atlas, подпись LSS скрыта. " +
-			"Плюс: чистые честные кубики без лишнего текста; минус: результат может отличаться от брошенного в LSS.",
-		lss:
-			"Кубики Atlas не бросаются — показывается только результат LSS. " +
-			"Плюс: точное соответствие броску партии, без дублирующих кубиков; минус: нет анимированных кубиков на карте.",
-		external:
-			"Мост регистрируется как исполнитель бросков в LSS (rollExecutor). Броски игроков выполняются костями Atlas, " +
-			"а грани возвращаются в лист — итог листа и кубики на карте совпадают. Нужен scope room:command; игроки должны " +
-			"включить «Управление бросками» у моста в листе.",
-	};
-	return opts[mode];
 }
 
 /** Прочитать SSE-поток как асинхронный итератор фреймов.
@@ -378,6 +385,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	// ---- внешние броски (rollExecutor) ----
 	executorReady = false; // подтвердил ли LSS готовность исполнителя (публичный: меняется в логе настроек)
 	private rollResults = new Map<string, { faces?: number[]; seed?: number }>(); // requestId → результат (дедуп)
+	private lastAttackCrit = new Map<string, boolean>(); // characterId → последний бросок атаки был критическим (nat20; одноразово)
 
 	/** Добавить строку во внутренний лог (и продублировать в консоль для отладки). */
 	log(text: string) {
@@ -400,6 +408,12 @@ export default class LssAtlasBridgePlugin extends Plugin {
 
 	async onload() {
 		await this.loadSettings();
+		// Режим всегда фиксирован на «Внешние броски»; остальные закомментированы (см. rollModeDesc/настройки).
+		if (this.settings.rollMode !== "external") {
+			this.settings.rollMode = "external";
+			await this.saveSettings();
+		}
+		this.ensureRollExecutorId();
 		this.syncLssModeToCC();
 		this.addSettingTab(new LssSettingTab(this.app, this));
 
@@ -547,8 +561,8 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			// При 401 — обновляем токен и переоткрываем поток для того же room_id
 			if (msg.includes("401") && (this.settings.refreshToken || this.settings.manualToken)) {
 				this.log("получен 401, пробую обновить токен");
-				if (this.settings.refreshToken && this.settings.clientId) {
-					new Notice("LSS → Atlas: токен истёк (401), обновляю…");
+				if (this.settings.refreshToken) {
+				new Notice("LSS → Atlas: токен истёк (401), обновляю…");
 					const fresh = await this.refreshToken();
 					if (fresh) {
 						this.log("токен обновлён, переподключаюсь");
@@ -602,10 +616,11 @@ export default class LssAtlasBridgePlugin extends Plugin {
 						: "LSS → Atlas: подключение активно (персонажей: 0).",
 				);
 			}, 1200);
-			// Печатаем состав целиком, чтобы мастер увидел, что комната подключена
+			// Печатаем состав целиком, чтобы мастер увидел, что комната подключена.
+			// Каждое имя персонажа — на новой строке.
 			if (this.settings.includeRoster) {
-				const names = [...this.roster.values()].join(", ");
-				this.post(`🎲 LSS: комната подключена — персонажи: ${names || "(пусто)"}`);
+				const names = [...this.roster.values()].join("\n");
+				this.post(`🎲 LSS: комната подключена — персонажи:\n${names || "(пусто)"}`);
 			}
 		} catch (e) {
 			console.warn("[LSS-Atlas] roster parse error", e);
@@ -668,8 +683,24 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			const total = rec?.total ?? 0;
 			const breakdown = formatRollParts(rec?.parts, total);
 			const kind = evt.roll?.display?.kindLabel || rec?.meta?.kind || "";
-			this.log(`бросок: ${char} — ${title} — ${formula} = ${total}`);
+			// Критический бросок атаки: LSS помечает его в display.isCritHit.
+			// Используем этот флаг для передачи в CC; фолбэк — натуральная 20 (lssNat).
+			const isAttack = /d20/i.test(notation) && !/проверк|спасброс|сброс|сложность/i.test(title + " " + kind);
+			const nat = lssNat(d20sFromParts(rec?.parts), notation, total);
+			const isCrit =
+				evt.roll?.display?.isCritHit === true ||
+				(isAttack && nat === 20 && d20sFromParts(rec?.parts).some((d) => d === 20));
+			if (isAttack) this.lastAttackCrit.set(evt.characterId, isCrit);
+			this.log(`бросок: ${char} — ${title} — ${formula} = ${total}${isCrit ? " (КРИТ)" : ""}`);
 			this.post(`🎲 ${char}: ${title} — ${formula} = ${total}`);
+
+			// Режим «внешние броски»: если этот roll-событие — результат броска, который уже
+			// выполнил наш исполнитель (onRollRequest), кость Atlas уже показана при касте —
+			// повторно не бросаем. Если originRequestId нет (LSS бросил сам) — показываем кость.
+			const rolledByExecutor =
+				this.settings.rollMode === "external" &&
+				evt.originRequestId != null &&
+				this.rollResults.has(evt.originRequestId);
 
 			// Ручной спасбросок цели из LSS для ожидаемой AoE-области в CC.
 			if (/спасброс|saving throw|saving throw check|проверк/i.test(title + " " + kind)
@@ -680,16 +711,43 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					| { applyAoESave?: (e: Record<string, unknown>) => void } | undefined;
 				cc?.applyAoESave?.({ attacker: char, total, dc });
 			}
-			this.atlasRoll(notation, {
-				label: title,
-				tokenName: char,
-				lss: breakdown,
-				kind,
-			});
-			this.bridgeToCC(char, formula, notation, total, kind, title, d20sFromParts(rec?.parts));
+			const d20s = d20sFromParts(rec?.parts);
+			if (!rolledByExecutor) {
+				const facesRaw = facesFromParts(rec?.parts);
+				const sides = this.dieSidesFromFormula(notation);
+				// Преимущество/помеха (kh/kl): LSS даёт только сохранённую грань. Если граней
+				// меньше, чем кубиков в формуле, сворачиваем нотацию на одну кость без дубля.
+				const rollFormula = facesRaw.length > 0 && facesRaw.length < sides.length
+					? this.collapseKhKlFormula(notation, facesRaw.length)
+					: notation;
+				this.atlasRoll(rollFormula, {
+					label: title,
+					tokenName: char,
+					lss: breakdown,
+					kind,
+					faces: facesRaw,
+				});
+			}
+			this.bridgeToCC(char, formula, notation, total, kind, title, d20s, isCrit, evt.characterId);
 		} catch (e) {
 			console.warn("[LSS-Atlas] roll parse error", e);
 		}
+	}
+
+	/**
+	 * Построить формулу для отрисовки кости Atlas, синхронизированную с гранями LSS.
+	 * Для бросков преимущества/помехи (NdX kh/kl) LSS присылает в rec.parts только
+	 * СОХРАНЁННУЮ грань (второй бросок недоступен). Если граней меньше, чем кубиков
+	 * в формуле, сворачиваем kh/kl: рисуем ровно столько костей, сколько есть граней,
+	 * без дублирования (которое давало две одинаковые d20). Итог совпадает с LSS,
+	 * т.к. kh→max/kl→min от одних и тех же значений = само значение.
+	 */
+	private collapseKhKlFormula(formula: string, facesCount: number): string {
+		if (facesCount === 0) return formula;
+		const re = /(\d*)[dD](\d+)(?:kh|kl|dh|dl)\d+/gi;
+		if (!re.test(formula)) return formula;
+		// заменим кубик kh/kl на одиночный кубик того же размера
+		return formula.replace(/(\d*)[dD](\d+)(?:kh|kl|dh|dl)\d+/gi, (_m, _n, s) => `1d${s}`);
 	}
 
 	/** Стабильный id исполнителя: генерируем при первом включении и сохраняем в настройках. */
@@ -831,6 +889,8 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		kind: string,
 		title: string,
 		d20s: number[] = [],
+		isCrit = false,
+		characterId?: string,
 	) {
 		try {
 			const cc = (this.app as unknown as { plugins?: { plugins?: Record<string, unknown> } })
@@ -860,6 +920,14 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				cc.receiveFromBridge({ attacker: char, abilityName: title, healTotal: total, healFormula: formula || notation, healOnly: true, kind });
 				return;
 			}
+			// Урон, следующий после критической атаки того же персонажа: LSS уже посчитал удвоенные
+			// кости урона, поэтому число не меняем, но помечаем карточку как критическую.
+			// Крит-статус одноразовый: сбрасываем после применения, чтобы не пометить следующий обычный урон.
+			let dmgCrit = false;
+			if (!isD20 && characterId != null) {
+				dmgCrit = this.lastAttackCrit.get(characterId) === true;
+				this.lastAttackCrit.delete(characterId);
+			}
 			cc.receiveFromBridge(
 				isD20
 					? {
@@ -868,8 +936,9 @@ export default class LssAtlasBridgePlugin extends Plugin {
 							total: total,
 							abilityName: title,
 							isAttack: true,
+							crit: isCrit,
 						}
-					: { attacker: char, abilityName: title, damageTotal: total, damageFormula: dmgFormula, damageOnly: true, kind },
+					: { attacker: char, abilityName: title, damageTotal: total, damageFormula: dmgFormula, damageOnly: true, kind, crit: dmgCrit },
 			);
 		} catch (e) {
 			console.warn("[LSS-Atlas] bridgeToCC error", e);
@@ -912,6 +981,10 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			const char = this.roster.get(evt.characterId) ?? "??";
 			const name = evt.spell.name;
 			const isHealSpell = /лечени|исцел|heal|healing|восстанов/i.test(name);
+			// Массовое лечение: до скольких существ оно распространяется (кликов цели).
+			const healTargets = /множественное\s*лечащее|mass\s*healing\s*word|mass\s*heal|молебен\s*лечения|prayer\s*of\s*healing|prayer\s*healing/i.test(name)
+				? 6
+				: 1;
 			let healTotal = 0;
 			let healFormula = "";
 			const parts = (evt.rolls ?? []).map((r) => {
@@ -919,7 +992,11 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				const formula = rec?.formula ?? "";
 				const notation = rec?.notation ?? formula;
 				const total = rec?.total ?? 0;
-				this.atlasRoll(notation, { label: `${name} ${rec?.meta?.title ?? ""}`.trim(), tokenName: char });
+				this.atlasRoll(notation, {
+					label: `${name} ${rec?.meta?.title ?? ""}`.trim(),
+					tokenName: char,
+					faces: facesFromParts(rec?.parts),
+				});
 				// Лечащее заклинание: суммируем результат, чтобы передать в CC как лечение.
 				if (isHealSpell && typeof total === "number") {
 					healTotal += total;
@@ -937,7 +1014,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					| { receiveFromBridge?: (evt: Record<string, unknown>) => void }
 					| undefined;
 				if (cc?.receiveFromBridge) {
-					cc.receiveFromBridge({ attacker: char, abilityName: name, healTotal, healFormula, healOnly: true, kind: "spell" });
+					cc.receiveFromBridge({ attacker: char, abilityName: name, healTotal, healFormula, healOnly: true, kind: "spell", targets: healTargets });
 				}
 			}
 
@@ -977,7 +1054,10 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	 *  - atlas — только кубики Atlas
 	 *  - lss   — без кубиков, только результат LSS (лог/публикация)
 	 */
-	private atlasRoll(formula: string, opts?: { label?: string; tokenName?: string; lss?: string; kind?: string }) {
+	private atlasRoll(
+		formula: string,
+		opts?: { label?: string; tokenName?: string; lss?: string; kind?: string; faces?: number[] },
+	) {
 		if (!formula) return;
 		const mode = this.settings.rollMode ?? "both";
 		// режим "lss": кубики не бросаем — показываем всплывающее уведомление с результатом LSS
@@ -998,7 +1078,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			// подпись с результатом LSS только в режиме "both"
 			const abilityName =
 				mode === "both" && opts?.lss ? `${base} · LSS ${opts.lss}`.trim() : base;
-			const r = dice.rollDice(formula, {
+			const r = this.rollWithLssFaces(dice, formula, opts?.faces, {
 				type: "statblock",
 				acc: true,
 				tokenName: opts?.tokenName,
@@ -1009,6 +1089,65 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		} catch (e) {
 			this.log(`ошибка rollDice: ${String(e)}`);
 		}
+	}
+
+	/**
+	 * Бросить кость Atlas, принудительно воспроизводя грани, выпавшие в LSS.
+	 * Atlas отображает кубик через dice.inputs.random (float 0..1), где грань
+	 * = floor(rnd * sides) + 1. Чтобы визуал совпадал с броском LSS, временно
+	 * подменяем провайдер: для каждой грани LSS (в порядке броска, из rec.parts)
+	 * подаём значение из интервала ]F-1, F]/sides, дающее ровно эту грань.
+	 * Размеры кубиков извлекаем из формулы в том же порядке.
+	 * Без faces — бросаем честно; лишние запросы random (explode/reroll) —
+	 * добиваем честным random.
+	 */
+	private rollWithLssFaces(
+		dice: { inputs?: { random?: () => number }; rollDice?: (f: string, s?: unknown) => { total: number; formula?: string } | null },
+		formula: string,
+		faces: number[] | undefined,
+		src: Record<string, unknown>,
+	): { total: number; formula?: string } | null {
+		const roll = () => dice.rollDice?.(formula, src) ?? null;
+		if (!faces || faces.length === 0 || !dice.inputs || typeof dice.inputs.random !== "function") {
+			return roll();
+		}
+		const sidesByDie = this.dieSidesFromFormula(formula);
+		if (sidesByDie.length === 0) return roll();
+		const backupRandom = dice.inputs.random;
+		const origFaces = [...faces];
+		const queue = [...faces];
+		let idx = 0;
+		dice.inputs.random = () => {
+			if (idx < sidesByDie.length && idx < queue.length) {
+				const sides = sidesByDie[idx];
+				const face = queue[idx++];
+				// середина интервала ]face-1, face] / sides — безопасно для floor(rnd*sides)+1
+				return Math.max(0, Math.min(0.999999, (face - 0.5) / sides));
+			}
+			return backupRandom();
+		};
+		try {
+			const r = roll();
+			if (r && typeof r.total === "number") {
+				this.log(`кубики Atlas (синхро LSS): ${formula} = ${r.total} (грани ${origFaces.join(",")})`);
+			}
+			return r;
+		} finally {
+			dice.inputs.random = backupRandom;
+		}
+	}
+
+	/** Извлечь размеры кубиков из формулы в порядке их появления (с учётом количества). */
+	private dieSidesFromFormula(formula: string): number[] {
+		const sides: number[] = [];
+		const re = /(\d*)[dD](\d+)/g;
+		let m: RegExpExecArray | null;
+		while ((m = re.exec(formula)) !== null) {
+			const count = m[1] === "" ? 1 : parseInt(m[1], 10) || 1;
+			const s = parseInt(m[2], 10) || 20;
+			for (let i = 0; i < count; i++) sides.push(s);
+		}
+		return sides;
 	}
 
 	/** Показать результат LSS как всплывающее уведомление Obsidian (режим "только LSS"). */
@@ -1073,7 +1212,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 
 	/** Начать OAuth Authorization Code + PKCE; результат придёт на страницу-калбэк на GitHub Pages */
 	async authFlow() {
-		const clientId = this.settings.clientId;
+		const clientId = LSS_CLIENT_ID;
 		if (!clientId) {
 			new Notice(
 				"LSS → Atlas: укажите client_id (получите его у @shakusky после регистрации домена).",
@@ -1125,7 +1264,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		const body = {
 			grant_type: "authorization_code",
 			code,
-			client_id: this.settings.clientId,
+			client_id: LSS_CLIENT_ID,
 			redirect_uri: REDIRECT_URI,
 			code_verifier: verifier,
 		};
@@ -1153,7 +1292,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			this.settings.roomCode = data.room_code ?? "";
 			this.settings.refreshId = crypto.randomUUID();
 			await this.saveSettings();
-			this.log(`OAuth готов: room_id=${data.room_id ?? "?"}, room_code=${data.room_code ?? "?"}, client=${this.settings.clientId}`);
+			this.log(`OAuth готов: room_id=${data.room_id ?? "?"}, room_code=${data.room_code ?? "?"}, client=${LSS_CLIENT_ID}`);
 			new Notice(`LSS → Atlas: подключено. Код комнаты для игроков: ${data.room_code ?? "—"}`, 8000);
 			if (this.settings.autoConnect) void this.connect();
 		} catch (e) {
@@ -1164,7 +1303,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 
 	/** Обновить токен и переоткрыть поток для того же room_id */
 	private async refreshToken(): Promise<string | null> {
-		const clientId = this.settings.clientId;
+		const clientId = LSS_CLIENT_ID;
 		const refreshToken = this.settings.refreshToken;
 		if (!clientId || !refreshToken) return null;
 		try {
@@ -1259,27 +1398,6 @@ class LssSettingTab extends PluginSettingTab {
 		});
 
 		new Setting(containerEl)
-			.setName("client_id")
-			.setDesc("Регистрируется у @shakusky после настройки домена.")
-			.addText((t) =>
-				t
-					.setPlaceholder("your-client-id")
-					.setValue(this.plugin.settings.clientId)
-					.onChange(async (v) => {
-						this.plugin.settings.clientId = v.trim();
-						await this.plugin.saveSettings();
-					}),
-			);
-
-		new Setting(containerEl)
-			.setName("redirect_uri")
-			.setDesc("Страница возврата (GitHub Pages) — фиксированный адрес.")
-			.addText((t) => {
-				t.inputEl.disabled = true;
-				t.setPlaceholder(REDIRECT_URI);
-			});
-
-		new Setting(containerEl)
 			.setName("ext_room_id")
 			.setDesc("Внешний ID комнаты (строка 1–128 символов).")
 			.addText((t) =>
@@ -1291,6 +1409,35 @@ class LssSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					}),
 			);
+
+		// Системная информация: client_id (захардкожен), redirect_uri и внутренний room_id
+		// (скрыты в спойлере, т.к. нужны только для отладки)
+		const sysDetails = createEl("details", { parent: containerEl });
+		sysDetails.createEl("summary", { text: "Системная информация" });
+
+		new Setting(sysDetails)
+			.setName("client_id")
+			.setDesc("Захардкожен в коде плагина.")
+			.addText((t) => {
+				t.inputEl.disabled = true;
+				t.setValue(LSS_CLIENT_ID);
+			});
+
+		new Setting(sysDetails)
+			.setName("redirect_uri")
+			.setDesc("Страница возврата (GitHub Pages) — фиксированный адрес.")
+			.addText((t) => {
+				t.inputEl.disabled = true;
+				t.setValue(REDIRECT_URI);
+			});
+
+		new Setting(sysDetails)
+			.setName("room_id (внутренний)")
+			.setDesc("ID комнаты в LSS (используется в URL API).")
+			.addText((t) => {
+				t.inputEl.disabled = true;
+				t.setValue(this.plugin.settings.roomId || "—");
+			});
 
 		new Setting(containerEl).setName("OAuth").setHeading();
 
@@ -1307,15 +1454,30 @@ class LssSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl).setName("Текущая комната").setHeading();
 
-		new Setting(containerEl)
+const roomCodeSetting = new Setting(containerEl)
 			.setName("Код комнаты (для игроков)")
-			.setDesc("Игроки вступают в комнату по этому коду в листе/приложении LSS.")
-			.addText((t) => {
-				t.inputEl.disabled = true;
-				t.setValue(this.plugin.settings.roomCode || "—");
-			});
+			.setDesc("Игроки вступают в комнату по этому коду в листе/приложении LSS.");
+		roomCodeSetting.addText((t) => {
+			t.inputEl.disabled = true;
+			t.setValue(this.plugin.settings.roomCode || "—");
+		});
+		roomCodeSetting.addButton((b) =>
+			b.setButtonText("Скопировать").onClick(async () => {
+				const code = this.plugin.settings.roomCode;
+				if (!code) {
+					new Notice("Код комнаты ещё не получен.");
+					return;
+				}
+				await navigator.clipboard.writeText(code);
+				new Notice(`Код комнаты скопирован: ${code}`);
+			}),
+		);
 
-		new Setting(containerEl)
+		// Системная информация об ID комнаты (спойлер)
+		const roomDetails = createEl("details", { parent: containerEl });
+		roomDetails.createEl("summary", { text: "room_id (внутренний) и ext_room_id" });
+
+		new Setting(roomDetails)
 			.setName("room_id (внутренний)")
 			.setDesc("ID комнаты в LSS (используется в URL API).")
 			.addText((t) => {
@@ -1323,7 +1485,7 @@ class LssSettingTab extends PluginSettingTab {
 				t.setValue(this.plugin.settings.roomId || "—");
 			});
 
-		new Setting(containerEl)
+		new Setting(roomDetails)
 			.setName("ext_room_id")
 			.setDesc("Стабильный внешний ключ комнаты (задаётся этим плагином).")
 			.addText((t) => {
@@ -1331,11 +1493,11 @@ class LssSettingTab extends PluginSettingTab {
 				t.setValue(this.plugin.settings.extRoomId || "—");
 			});
 
-		new Setting(containerEl)
-			.setName("Ручной токен (для тестов, до client_id)")
-			.setHeading();
+		// Тестирование: ручной токен и room_id (LSS) скрыты в спойлере
+		const testDetails = createEl("details", { parent: containerEl });
+		testDetails.createEl("summary", { text: "Тестирование" });
 
-		new Setting(containerEl)
+		new Setting(testDetails)
 			.setName("room_id (LSS)")
 			.setDesc("24-символьный hex-идентификатор комнаты.")
 			.addText((t) =>
@@ -1348,7 +1510,7 @@ class LssSettingTab extends PluginSettingTab {
 					}),
 			);
 
-		new Setting(containerEl)
+		new Setting(testDetails)
 			.setName("Bearer-токен (ручной)")
 			.setDesc("Можно вставить access_token напрямую для быстрых тестов.")
 			.addText((t) =>
@@ -1373,6 +1535,9 @@ class LssSettingTab extends PluginSettingTab {
 					}),
 			);
 
+		// === ВЫБОР РЕЖИМА СКРЫТ: плагин всегда работает в режиме «Внешние броски».
+		// Код ниже оставлен на случай возврата других режимов (см. также rollModeDesc).
+		/*
 		const rollSetting = new Setting(containerEl)
 			.setName("Режим отображения бросков в Atlas")
 			.setDesc(rollModeDesc(this.plugin.settings.rollMode))
@@ -1395,6 +1560,7 @@ class LssSettingTab extends PluginSettingTab {
 						void this.plugin.connect();
 					}),
 			);
+		*/
 
 		new Setting(containerEl)
 			.setName("Автоподключение")
