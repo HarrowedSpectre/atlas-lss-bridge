@@ -1,0 +1,89 @@
+/* LSS → Atlas Bridge */
+
+.lss-log {
+	display: block;
+	width: 100%;
+	max-height: 240px;
+	overflow-y: auto;
+	background-color: var(--background-secondary);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 6px;
+	padding: 6px;
+	font-family: var(--font-monospace);
+	font-size: 12px;
+	line-height: 1.5;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.lss-log-line {
+	padding: 1px 2px;
+	color: var(--text-normal);
+}
+
+.lss-log-line-error {
+	color: var(--text-error);
+}
+
+.lss-log-line-warn {
+	color: var(--text-warning);
+}
+
+/* Всплывающее уведомление с результатом LSS (режим "только LSS") */
+.lss-notice {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.lss-notice-label {
+	font-weight: 600;
+	color: var(--text-normal);
+}
+
+.lss-notice-title {
+	color: var(--text-muted);
+}
+
+.lss-notice-formula {
+	font-family: var(--font-monospace);
+	font-size: 1.15em;
+	font-weight: 600;
+	color: var(--text-accent);
+}
+
+/* Индикатор состояния на иконке быстрого подключения в боковой панели
+   Obsidian ribbon: addRibbonIcon возвращает элемент .clickable-icon с <svg> внутри.
+   Классы добавляются непосредственно к этому элементу. */
+.lss-ind-ok {
+	--icon-color: var(--color-green);
+	color: var(--color-green);
+}
+.lss-ind-ok svg {
+	fill: var(--color-green);
+	stroke: currentColor;
+}
+.lss-ind-warn {
+	--icon-color: var(--color-yellow);
+	color: var(--color-yellow);
+}
+.lss-ind-warn svg {
+	fill: var(--color-yellow);
+	stroke: currentColor;
+}
+.lss-ind-err {
+	--icon-color: var(--color-red);
+	color: var(--color-red);
+}
+.lss-ind-err svg {
+	fill: var(--color-red);
+	stroke: currentColor;
+}
+.lss-ind-idle {
+	--icon-color: var(--text-muted);
+	color: var(--text-muted);
+}
+.lss-ind-idle svg {
+	fill: var(--text-muted);
+	stroke: currentColor;
+}
