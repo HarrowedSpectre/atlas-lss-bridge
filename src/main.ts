@@ -30,12 +30,11 @@ interface LSSSettings {
 	// "both"  — кубики Atlas + подпись с результатом LSS
 	// "atlas" — только кубики Atlas (без подписи LSS)
 	// "lss"   — без кубиков, только наглядная табличка/текст результата LSS
-	rollMode: "both" | "atlas" | "lss";
+	rollMode: "both" | "atlas" | "lss" | "external";
 	aoeDc: Record<string, number>; // DC по нормализованному имени заклинания
 	aoeDcDefault: number;          // фолбэк, если точного DC в настройках нет
 	// Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает результат.
 	rollExecutorId: string;   // стабильный id исполнителя (сохраняется между переподключениями)
-	rollExecEnabled: boolean; // мост является исполнителем бросков (по умолчанию выключено)
 }
 
 const DEFAULT_SETTINGS: LSSSettings = {
@@ -55,7 +54,6 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	aoeDc: {},
 	aoeDcDefault: 15,
 	rollExecutorId: "",
-	rollExecEnabled: false,
 };
 
 // ---- типы LSS Character API (упрощённо) ----
@@ -245,7 +243,7 @@ function lssNat(d20s: number[], notation: string, total: number): number | null 
 	return total <= 20 ? total : null;
 }
 
-function rollModeDesc(mode: "both" | "atlas" | "lss"): string {
+function rollModeDesc(mode: "both" | "atlas" | "lss" | "external"): string {
 	const opts: Record<string, string> = {
 		both:
 			"Кубики Atlas бросаются честно, а в подписи показывается истинный результат LSS. " +
@@ -256,6 +254,10 @@ function rollModeDesc(mode: "both" | "atlas" | "lss"): string {
 		lss:
 			"Кубики Atlas не бросаются — показывается только результат LSS. " +
 			"Плюс: точное соответствие броску партии, без дублирующих кубиков; минус: нет анимированных кубиков на карте.",
+		external:
+			"Мост регистрируется как исполнитель бросков в LSS (rollExecutor). Броски игроков выполняются костями Atlas, " +
+			"а грани возвращаются в лист — итог листа и кубики на карте совпадают. Нужен scope room:command; игроки должны " +
+			"включить «Управление бросками» у моста в листе.",
 	};
 	return opts[mode];
 }
@@ -503,7 +505,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 
 	private async runStream(roomId: string, token: string, signal: AbortSignal) {
 		this.setStatus("Подключение…");
-		const rollExec = this.settings.rollExecEnabled
+		const rollExec = this.settings.rollMode === "external"
 			? this.ensureRollExecutorId()
 			: undefined;
 		try {
@@ -535,7 +537,9 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					continue;
 				}
 			}
-			this.setStatus("Поток завершён");
+			// Поток прерван намеренно (переподключение/остановка) — не пишем «Поток завершён».
+			if (!this.stopped && !signal.aborted) this.setStatus("Поток завершён");
+			else if (this.stopped) this.setStatus("Остановлено");
 		} catch (e) {
 			if (this.stopped || signal.aborted) return;
 			this.setStatus("Обрыв соединения");
@@ -813,7 +817,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				.plugins?.plugins?.["atlas-combat-companion"] as
 				| { setLssMode?: (mode: string) => void }
 				| undefined;
-			cc?.setLssMode?.(this.settings.rollMode);
+			cc?.setLssMode?.(this.settings.rollMode === "external" ? "both" : this.settings.rollMode);
 		} catch (e) {
 			console.warn("[LSS-Atlas] syncLssModeToCC error", e);
 		}
@@ -1378,44 +1382,19 @@ class LssSettingTab extends PluginSettingTab {
 						both: "Кубики Atlas + результат LSS (оба)",
 						atlas: "Только кубики Atlas",
 						lss: "Только результат LSS",
+						external: "Внешние броски (мост бросает костями Atlas)",
 					})
 					.setValue(this.plugin.settings.rollMode)
 					.onChange(async (v) => {
-						this.plugin.settings.rollMode = v as "both" | "atlas" | "lss";
+						const mode = v as "both" | "atlas" | "lss" | "external";
+						this.plugin.settings.rollMode = mode;
+						if (mode === "external") this.plugin.ensureRollExecutorId();
 						await this.plugin.saveSettings();
-						rollSetting.setDesc(rollModeDesc(v as "both" | "atlas" | "lss"));
+						rollSetting.setDesc(rollModeDesc(mode));
 						this.plugin.syncLssModeToCC();
-					}),
-			);
-
-		// Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает результат.
-		const extRollSetting = new Setting(containerEl)
-			.setName("Внешние броски (мост бросает костями Atlas)")
-			.setDesc(
-				"Когда включено, лист LSS отдаёт броски мосту: мост бросает их костями Atlas и возвращает результат в лист " +
-				"(нужен scope room:command, см. OAuth; игроки должны включить «Управление бросками»). " +
-				"Переподключение выполняется автоматически.",
-			)
-			.addToggle((t) =>
-				t
-					.setValue(this.plugin.settings.rollExecEnabled)
-					.onChange(async (v) => {
-						this.plugin.settings.rollExecEnabled = v;
-						if (v) this.plugin.ensureRollExecutorId();
-						await this.plugin.saveSettings();
-						extRollSetting.setDesc(
-							v
-								? "Включено. Переподключитесь к комнате и отметьте мост в листе как исполнителя бросков."
-								: "Выключено. LSS бросает сам, мост работает как обычный мост.",
-						);
 						void this.plugin.connect();
 					}),
 			);
-		extRollSetting.setDesc(
-			this.plugin.settings.rollExecEnabled
-				? "Включено. Переподключитесь к комнате и отметьте мост в листе как исполнителя бросков."
-				: "Выключено. LSS бросает сам, мост работает как обычный мост.",
-		);
 
 		new Setting(containerEl)
 			.setName("Автоподключение")
