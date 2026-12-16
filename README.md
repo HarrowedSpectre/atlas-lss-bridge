@@ -21,7 +21,7 @@ Obsidian-плагин-мост между **Long Story Short (Vortex)** и **Atl
 ## Изменения в 0.3.0 (внешние броски)
 
 - **Внешние броски** (`rollExecutor`):
-  - Настройка `rollExecEnabled` (тумблер «Внешние броски») + стабильный `rollExecutorId`.
+  - Режим `external` в «Режиме отображения бросков в Atlas» («Внешние броски») + стабильный `rollExecutorId`.
   - OAuth-скоп расширен до `room:read room:command` (нужен для ответа командами).
   - Поток SSE открывается с `?rollExecutor=<id>`; обрабатываются события `roll.executor` (готовность/`busy`) и `roll.request`.
   - На `roll.request` мост бросает формулу костями Atlas (`getDiceTool().rollDice`) и возвращает в LSS `faces` через `POST .../characters/{id}/commands` (`dice.result.record`).
