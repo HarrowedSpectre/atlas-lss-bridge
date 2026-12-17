@@ -41,7 +41,7 @@ interface LSSSettings {
 
 const DEFAULT_SETTINGS: LSSSettings = {
 	clientId: "atlas-lss-bridge",
-	extRoomId: "atlas-lss-bridge",
+	extRoomId: "",
 	roomName: "Atlas Bridge",
 	accessToken: "",
 	refreshToken: "",
@@ -50,7 +50,7 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	refreshId: "",
 	manualToken: "",
 	manualRoomId: "",
-	autoConnect: true,
+	autoConnect: false,
 	includeRoster: true,
 	rollMode: "both",
 	aoeDc: {},
@@ -1238,7 +1238,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			state,
 			code_challenge: challenge,
 			code_challenge_method: "S256",
-			ext_room_id: this.settings.extRoomId || "atlas-lss-bridge",
+			ext_room_id: this.settings.extRoomId,
 			room_name: this.settings.roomName || "Atlas Bridge",
 		});
 
@@ -1402,10 +1402,10 @@ class LssSettingTab extends PluginSettingTab {
 			.setDesc("Внешний ID комнаты (строка 1–128 символов).")
 			.addText((t) =>
 				t
-					.setPlaceholder("atlas-lss-bridge")
+					.setPlaceholder("")
 					.setValue(this.plugin.settings.extRoomId)
 					.onChange(async (v) => {
-						this.plugin.settings.extRoomId = v.trim() || "atlas-lss-bridge";
+						this.plugin.settings.extRoomId = v.trim();
 						await this.plugin.saveSettings();
 					}),
 			);
@@ -1473,9 +1473,18 @@ const roomCodeSetting = new Setting(containerEl)
 			}),
 		);
 
+		new Setting(containerEl)
+			.setName("Управление соединением")
+			.addButton((b) =>
+				b.setButtonText("Подключить").onClick(() => void this.plugin.connect()),
+			)
+			.addButton((b) =>
+				b.setButtonText("Отключить").onClick(() => this.plugin.disconnect()),
+			);
+
 		// Системная информация об ID комнаты (спойлер)
 		const roomDetails = createEl("details", { parent: containerEl });
-		roomDetails.createEl("summary", { text: "room_id (внутренний) и ext_room_id" });
+		roomDetails.createEl("summary", { text: "Информация о подключении" });
 
 		new Setting(roomDetails)
 			.setName("room_id (внутренний)")
@@ -1575,15 +1584,6 @@ const roomCodeSetting = new Setting(containerEl)
 			);
 
 		new Setting(containerEl)
-			.setName("Управление соединением")
-			.addButton((b) =>
-				b.setButtonText("Подключить").onClick(() => void this.plugin.connect()),
-			)
-			.addButton((b) =>
-				b.setButtonText("Отключить").onClick(() => this.plugin.disconnect()),
-			);
-
-		new Setting(containerEl)
 			.setName("Журнал работы")
 			.setDesc("Последние действия плагина. Обновляется вживую.")
 			.setHeading();
@@ -1602,14 +1602,29 @@ const roomCodeSetting = new Setting(containerEl)
 
 		this.plugin.renderLog();
 
-		new Setting(containerEl).addButton((b) =>
-			b
-				.setButtonText("Очистить лог")
+		new Setting(containerEl)
+			.addButton((b) =>
+				b.setButtonText("Скопировать лог").onClick(() => {
+					const logLines = (this.plugin as unknown as { logLines: { ts: number; text: string }[] }).logLines;
+					const last100 = logLines.slice(-100);
+					if (!last100.length) {
+						new Notice("Журнал пуст.");
+						return;
+					}
+					const text = last100
+						.map((l) => `[${new Date(l.ts).toLocaleTimeString()}] ${l.text}`)
+						.join("\n");
+					void navigator.clipboard.writeText(text);
+					new Notice(`Лог скопирован: ${last100.length} строк`);
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("Очистить лог")
 				.onClick(() => {
 					const logLines = (this.plugin as unknown as { logLines: unknown[] }).logLines;
 					logLines.length = 0;
 					this.plugin.renderLog();
 				}),
-		);
+			);
 	}
 }

@@ -1,6 +1,6 @@
 {
 	"name": "lss-atlas-bridge",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"description": "LSS (Vortex) → AtlasVTT roll bridge for Obsidian (external rolls, AoE, healing)",
 	"main": "main.js",
 	"scripts": {
