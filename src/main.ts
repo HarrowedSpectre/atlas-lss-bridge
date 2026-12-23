@@ -1,4 +1,4 @@
-import { App, Notice, Plugin, PluginSettingTab, Setting, requestUrl } from "obsidian";
+import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from "obsidian";
 
 const API_BASE = "https://api.longstoryshort.app";
 const AUTH_URL = "https://longstoryshort.app/oauth/authorize/";
@@ -11,6 +11,55 @@ const OBSIDIAN_URI = "lss-atlas-bridge";
 
 const SSE_URL = (roomId: string, rollExecutor?: string) =>
 	`${API_BASE}/character-api/v1/rooms/${roomId}/events${rollExecutor ? `?rollExecutor=${rollExecutor}` : ""}`;
+
+/** Explicit link between an LSS character and an AtlasVTT token for HP sync. */
+interface HpLink {
+	tokenId: string;
+	statblockPath?: string;
+	/** Last HP values applied from an LSS snapshot (runtime token resources.hp). */
+	lastHpCurrent?: number;
+	lastHpMax?: number;
+	/** Last temp HP applied through Atlas Combat Companion (its settings.tempHp). */
+	lastHpTemp?: number;
+	lastSnapshotVersion?: string;
+	/** Don't apply LSS snapshots older than this sheet version after a saved command. */
+	minSnapshotVersion?: string;
+	/** Ждёт решения мастера при расхождении HP после переподключения. */
+	awaitingDecision?: boolean;
+	/** HP, изменённые в Atlas, но не доставленные в LSS (лист закрыт или недоступен). */
+	localChange?: {
+		current: number;
+		max: number;
+		temp: number;
+		at: number;
+	};
+	/** Последнее известное состояние условий LSS (коды conditionId). */
+	lastConditions?: string[];
+	lastConditionsVersion?: string;
+	/** Состояния, изменённые в Atlas, но не доставленные в LSS (лист закрыт). */
+	localConditions?: string[];
+	/** Последний известный уровень истощения LSS (0–6). */
+	lastExhaustion?: number;
+	/** Уровень истощения из Atlas, не доставленный в LSS (лист закрыт). */
+	localExhaustion?: number;
+	/** In-flight command sent to LSS (Atlas → LSS sync). */
+	pending?: {
+		requestId: string;
+		kind: "hp" | "temp" | "condition" | "exhaustion";
+		action: Record<string, unknown>;
+		delta?: number;
+		targetHp?: number;
+		targetTemp?: number;
+		condition?: { code: string; active: boolean };
+		exhaustion?: { level: number };
+		baseVersion?: string;
+		sentAt?: number;
+		retries?: number;
+		/** Человекочитаемое состояние до/после для журнала применения. */
+		before?: string;
+		after?: string;
+	};
+}
 
 interface LSSSettings {
 	clientId: string;
@@ -37,6 +86,20 @@ interface LSSSettings {
 	aoeDcDefault: number;          // фолбэк, если точного DC в настройках нет
 	// Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает результат.
 	rollExecutorId: string;   // стабильный id исполнителя (сохраняется между переподключениями)
+	// Связки персонаж LSS (characterId) → токен AtlasVTT для синхронизации HP.
+	hpLinks: Record<string, HpLink>;
+	// Применять HP и временные HP из снимков LSS к токенам Atlas (LSS → Atlas).
+	hpSyncLssToAtlas: boolean;
+	// Отправлять изменения HP и временных HP из Atlas в лист LSS (Atlas → LSS).
+	hpSyncAtlasToLss: boolean;
+	// Синхронизировать состояния (condition.add / condition.remove) в обе стороны.
+	syncConditions: boolean;
+	// Синхронизировать трату ячеек заклинаний LSS → счётчики cast_level в статблоках Atlas.
+	syncSpellSlots: boolean;
+	// Ручные соответствия: Atlas condition id → код LSS (conditionId).
+	conditionMap: Record<string, string>;
+	// Ручной порог критического попадания по characterId (20 — обычный, 19 — Чемпион и т.п.).
+	critRanges: Record<string, number>;
 }
 
 const DEFAULT_SETTINGS: LSSSettings = {
@@ -56,7 +119,80 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	aoeDc: {},
 	aoeDcDefault: 15,
 	rollExecutorId: "",
+	hpLinks: {},
+	hpSyncLssToAtlas: true,
+	hpSyncAtlasToLss: true,
+	syncConditions: true,
+	syncSpellSlots: true,
+	conditionMap: {},
+	critRanges: {},
 };
+
+/**
+ * AtlasVTT 0.24.0: in memory a token keeps HP at `resources.hp` = { current, max }
+ * (legacy top-level `token.hp` is migrated on load via Vv() and serialized back via $qe()).
+ * A manually overridden maximum is tracked in `overriddenMax`; if `hp` is missing there,
+ * statblock sync (Wjt) overwrites the maximum. Write HP/patch max only through these helpers.
+ */
+export const ATLAS_HP_KEY = "hp" as const;
+
+const LSS_CONDITION_CODES = [
+	"blinded",
+	"charmed",
+	"deafened",
+	"frightened",
+	"grappled",
+	"incapacitated",
+	"invisible",
+	"paralyzed",
+	"petrified",
+	"poisoned",
+	"prone",
+	"restrained",
+	"stunned",
+	"unconscious",
+] as const;
+const LSS_CONDITION_SET = new Set<string>(LSS_CONDITION_CODES);
+const ATLAS_EXHAUSTION_ID = "dnd5e-exhaustion";
+
+interface AtlasTokenResource {
+	current?: number;
+	max?: number;
+}
+
+interface AtlasToken {
+	id?: string;
+	name?: string;
+	statblockPath?: string;
+	resources?: Record<string, AtlasTokenResource | undefined>;
+	/** Legacy on-disk shape; may still appear before migration. */
+	hp?: { current?: number; max?: number };
+	overriddenMax?: string[];
+	conditions?: string[];
+	conditionValues?: Record<string, number | undefined>;
+}
+
+/** Read HP from the runtime token shape, falling back to legacy top-level hp. */
+export function readAtlasTokenHp(tok: AtlasToken | undefined): { current: number; max: number } | null {
+	const src = tok?.resources?.[ATLAS_HP_KEY] ?? tok?.hp;
+	if (!src || typeof src.current !== "number" || typeof src.max !== "number") return null;
+	return { current: src.current, max: src.max };
+}
+
+/** Build an updateToken patch for HP in the canonical runtime path; max change also marks overriddenMax. */
+export function buildAtlasHpPatch(
+	tok: AtlasToken,
+	hp: { current: number; max: number },
+	writeMax: boolean,
+): { resources: Record<string, unknown>; overriddenMax?: string[] } {
+	const max = Math.max(0, hp.max);
+	const current = Math.max(0, Math.min(max, hp.current));
+	const resources = { ...(tok.resources ?? {}), [ATLAS_HP_KEY]: { current, max } };
+	if (!writeMax) return { resources };
+	const overridden = new Set(tok.overriddenMax ?? []);
+	overridden.add(ATLAS_HP_KEY);
+	return { resources, overriddenMax: [...overridden] };
+}
 
 // ---- типы LSS Character API (упрощённо) ----
 interface RosterEntry {
@@ -75,16 +211,86 @@ interface RollEvent {
 interface SpellCastEvent {
 	id: string;
 	characterId: string;
-	spell: { id: string; name: string; level: number; castLevel?: number };
+	spell: {
+		id: string;
+		name: string;
+		level: number;
+		castLevel?: number;
+		card?: {
+			attack?: { type?: string; bonus?: number; rollIndex?: number };
+			effects?: Array<{ kind?: string; formula?: string; damageType?: string; rollIndex?: number }>;
+			save?: { ability?: string; dc?: number };
+			area?: { shape?: string; size?: number; unit?: string; width?: number; height?: number };
+			description?: string;
+		};
+	};
 	rolls: RoomRoll[];
 }
 
-interface AoESpell { shape: string; size: number; save: number; damage: string; type: string; half: boolean; }
+interface LssSpellSlot {
+	amount?: number;
+	filled?: number;
+	level?: number;
+}
+
+interface SpellSlotSyncJob {
+	characterId: string;
+	name: string;
+	path: string;
+	levels: Map<number, { amount: number; used: number }>;
+	pact?: { amount: number; used: number };
+	version?: string;
+	signature: string;
+	sigKey: string;
+}
+
+interface AoESpell { shape: string; size: number; save: number; dc?: number; damage: string; type: string; half: boolean; width?: number; }
 function spellToAoe(name: string): AoESpell | null {
 	const n = normName(name);
 	if (/огненн[а-я]*\s*шар|fireball/i.test(n)) return { shape: "circle", size: 20, save: 1, damage: "8d6", type: "fire", half: true };   // спас ЛОВ (DEX=1)
 	if (/конус\s+холода|cone of cold/i.test(n)) return { shape: "cone", size: 60, save: 2, damage: "8d8", type: "cold", half: true };      // спас ТЕЛ (CON=2)
 	return null;
+}
+
+/** AoE-заклинание из структурированной карточки spell.card (площадь, спас, урон). */
+function spellToAoeFromCard(spell: SpellCastEvent["spell"]): AoESpell | null {
+	const card = spell.card;
+	const area = card?.area;
+	if (!area || typeof area.size !== "number" || !Number.isFinite(area.size)) return null;
+	const shapeMap: Record<string, string> = {
+		sphere: "circle",
+		radius: "circle",
+		cylinder: "circle",
+		cone: "cone",
+		cube: "square",
+		square: "square",
+		line: "line",
+		wall: "line",
+	};
+	const shape = shapeMap[String(area.shape ?? "").toLowerCase()];
+	if (!shape) return null;
+	const factor = String(area.unit ?? "ft").toLowerCase() === "mi" ? 5280 : 1;
+	const size = Math.max(0, area.size * factor);
+	const effects = card?.effects ?? [];
+	const dmgEffect = effects.find((e) => e?.kind === "damage");
+	const saveMap: Record<string, number> = { str: 0, dex: 1, con: 2, int: 3, wis: 4, cha: 5 };
+	const abil = String(card?.save?.ability ?? "").toLowerCase();
+	const save = abil in saveMap ? saveMap[abil] : -1;
+	const dc = typeof card?.save?.dc === "number" ? card.save.dc : undefined;
+	const desc = String(card?.description ?? "");
+	const damage = dmgEffect?.formula ?? "";
+	const type = dmgEffect?.damageType ?? "";
+	const half = /половин|half/i.test(desc) || (!desc && save >= 0 && !!damage);
+	return {
+		shape,
+		size,
+		save,
+		dc,
+		damage,
+		type,
+		half,
+		width: typeof area.width === "number" ? area.width * factor : undefined,
+	};
 }
 
 interface RoomRoll {
@@ -155,8 +361,82 @@ interface AtlasStore {
 	getState: () => {
 		addDiceLogEntry: (entry: AtlasLogEntry) => void;
 		isPlayerView?: boolean;
-		objects?: { tokens?: Record<string, { id?: string; name?: string; statblockPath?: string }> };
+		selectedIds?: string[];
+		objects?: { tokens?: Record<string, AtlasToken> };
+		updateToken?: (tokenId: string, patch: Record<string, unknown>) => void;
 	};
+}
+
+interface AtlasViewState {
+	selectedIds?: string[];
+	objects?: { tokens?: Record<string, AtlasToken> };
+	updateToken?: (tokenId: string, patch: Record<string, unknown>) => void;
+}
+
+interface AtlasViewStore {
+	getState: () => AtlasViewState;
+	subscribe?: (listener: (state: AtlasViewState, prev: AtlasViewState) => void) => () => void;
+}
+
+interface CommandReceiptLike {
+	requestId?: string;
+	characterId?: string;
+	phase?: string;
+	code?: string;
+	reason?: string;
+	revision?: number;
+	serverVersion?: string;
+	result?: {
+		current?: number;
+		max?: number;
+		temp?: number;
+		condition?: string;
+		active?: boolean;
+		level?: number;
+	};
+}
+
+interface CharacterStateResponse {
+	characterId?: string;
+	serverVersion?: string;
+	snapshotVersion?: string | null;
+	freshness?: string;
+	snapshot?: {
+		name?: string;
+		hp?: { current?: number; max?: number; temp?: number };
+	};
+}
+
+interface HpMismatchItem {
+	characterId: string;
+	name: string;
+	tokenId: string;
+	lss: { current: number; max: number; temp: number };
+	atlas: { current: number; max: number; temp: number };
+	snapshotVersion?: string;
+	freshness?: string;
+}
+
+/** Публичная часть Atlas Combat Companion, нужная для временных HP. */
+interface AtlasCombatCompanionLike {
+	getTemp?: (view: unknown, tokenId: string) => number;
+	setTemp?: (view: unknown, tokenId: string, n: number) => void;
+}
+
+function getAtlasCombatCompanion(app: App): AtlasCombatCompanionLike | null {
+	try {
+		const apis = (app as unknown as { plugins?: { plugins?: Record<string, unknown> } }).plugins?.plugins;
+		const cc = apis?.["atlas-combat-companion"] as AtlasCombatCompanionLike | undefined;
+		if (cc && typeof cc.setTemp === "function") return cc;
+	} catch {
+		/* CC может быть не установлен */
+	}
+	return null;
+}
+
+interface AtlasViewLike {
+	getViewType?: () => string;
+	store?: AtlasViewStore;
 }
 
 /** Найти активное приложение-вьюху Atlas (аналог atlasViews() в CC-ru). */
@@ -245,6 +525,39 @@ function facesFromParts(parts: RollPart[] | undefined): number[] {
 		}
 	}
 	return faces;
+}
+
+/** Разбить единый бросок Magic Missile (Nd4 + N) на урон каждой стрелы по граням. */
+function magicMissileDartsFromRoll(roll: RoomRoll): number[] | null {
+	const rec = roll.record;
+	const formula = String(rec?.formula ?? rec?.notation ?? "").replace(/\s+/g, "");
+	const m = /^(\d+)d4\+(\d+)$/i.exec(formula);
+	if (!m) return null;
+	const diceCount = Number(m[1]);
+	const mod = Number(m[2]);
+	if (!Number.isInteger(diceCount) || diceCount < 1 || mod !== diceCount) return null;
+	const faces = facesFromParts(rec?.parts).filter((v) => Number.isFinite(v));
+	if (faces.length !== diceCount) return null;
+	return faces.map((f) => f + 1);
+}
+/** Число стрел Magic Missile: 3 на 1 уровне + 1 за каждый уровень ячейки выше. */
+function magicMissileDartCount(spell: SpellCastEvent["spell"]): number | null {
+	if (!/волшебн[а-я]*\s*стрел|magic\s*missile/i.test(spell.name)) return null;
+	const base = typeof spell.level === "number" ? spell.level : 1;
+	const cast = typeof spell.castLevel === "number" ? spell.castLevel : base;
+	return Math.max(1, 3 + Math.max(0, cast - base));
+}
+
+/** Одиночный бросок урона одной стрелы 1d4 + M (формула и модификатор). */
+function magicMissileSingleDart(roll: RoomRoll): { total: number; mod: number } | null {
+	const rec = roll.record;
+	const formula = String(rec?.formula ?? rec?.notation ?? "").replace(/\s+/g, "");
+	const m = /^1?d4\+(\d+)$/i.exec(formula);
+	if (!m) return null;
+	const mod = Number(m[1]);
+	const total = Number(rec.total);
+	if (!Number.isFinite(mod) || !Number.isFinite(total)) return null;
+	return { total, mod };
 }
 
 /** Значения всех брошенных d20 из разложения (для наты при преимуществе/помехе). */
@@ -386,6 +699,24 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	executorReady = false; // подтвердил ли LSS готовность исполнителя (публичный: меняется в логе настроек)
 	private rollResults = new Map<string, { faces?: number[]; seed?: number }>(); // requestId → результат (дедуп)
 	private lastAttackCrit = new Map<string, boolean>(); // characterId → последний бросок атаки был критическим (nat20; одноразово)
+	private hpWarned = new Set<string>(); // дедуп предупреждений о связях HP (амбивалентность/сироты)
+	// ---- Ячейки заклинаний LSS → Atlas Statblock (cast_level) ----
+	private slotWarned = new Set<string>();
+	private slotSignatures = new Map<string, string>(); // characterId:path → последняя записанная сигнатура used
+	private slotVersions = new Map<string, string>(); // characterId → версия снимка, применённая к ячейкам
+	private slotWritePending = new Map<string, SpellSlotSyncJob>();
+	private slotWriteRunning = new Set<string>();
+	private slotNameGuards = new Set<() => void>();
+	// ---- HP Atlas → LSS ----
+	private viewSubs = new Map<AtlasViewStore, () => void>();
+	private hpTimers = new Map<string, number>();
+	private rejectedStreak = new Map<string, number>();
+	private conflictRetries = new Map<string, number>();
+	private mismatchCounts = new Map<string, number>();
+	private mismatchPending = new Set<string>();
+	private mismatchQueue: HpMismatchItem[] = [];
+	private mismatchModalOpen = false;
+	private reconcileInFlight = false;
 
 	/** Добавить строку во внутренний лог (и продублировать в консоль для отладки). */
 	log(text: string) {
@@ -440,10 +771,25 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			void this.handleCallback(params);
 		});
 
+		// Сканирование Atlas-вью: подписки на стор, новые вкладки, временные HP CC.
+		this.registerInterval(window.setInterval(() => this.scanAtlasViews(), 1500));
+		this.registerEvent(this.app.workspace.on("layout-change", () => this.scanAtlasViews()));
+		// Сбросить зависшие pending-команды старше 5 минут (например, после перезапуска).
+		let clearedStale = false;
+		for (const link of Object.values(this.settings.hpLinks)) {
+			if (link.pending && (!link.pending.sentAt || Date.now() - link.pending.sentAt > 5 * 60 * 1000)) {
+				link.pending = undefined;
+				clearedStale = true;
+			}
+		}
+		if (clearedStale) void this.saveSettings();
+		this.scanAtlasViews();
+
 		if (this.settings.autoConnect) void this.connect();
 	}
 
 	onunload() {
+		this.disposeHpSync();
 		this.disconnect();
 	}
 
@@ -526,6 +872,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			for await (const msg of readSSE(SSE_URL(roomId, rollExec), token, signal)) {
 				if (this.stopped || signal.aborted) break;
 				if (msg.event === "heartbeat") continue;
+				if (msg.event === "__error") throw new Error(`SSE stream: ${msg.data}`);
 				if (msg.event === "roster") {
 					this.onRoster(msg.data);
 					continue;
@@ -550,10 +897,18 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					this.onRollRequest(msg.data);
 					continue;
 				}
+				if (msg.event === "command") {
+					this.onCommandEvent(msg.data);
+					continue;
+				}
 			}
-			// Поток прерван намеренно (переподключение/остановка) — не пишем «Поток завершён».
-			if (!this.stopped && !signal.aborted) this.setStatus("Поток завершён");
-			else if (this.stopped) this.setStatus("Остановлено");
+			// Поток закрыт сервером/сетью без исключения — тоже переподключаемся.
+			if (!this.stopped && !signal.aborted) {
+				this.setStatus("Поток завершён — переподключение…");
+				this.connected = false;
+				this.setIndicator("warn");
+				this.scheduleReconnect();
+			} else if (this.stopped) this.setStatus("Остановлено");
 		} catch (e) {
 			if (this.stopped || signal.aborted) return;
 			this.setStatus("Обрыв соединения");
@@ -584,12 +939,1835 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	}
 
 	private scheduleReconnect() {
-		if (this.stopped) return;
+		if (this.stopped || this.reconnectTimer !== null) return;
 		this.reconnectDelay = Math.min(30000, this.reconnectDelay * 1.5);
 		this.reconnectTimer = window.setTimeout(() => {
 			this.reconnectTimer = null;
 			void this.connect();
 		}, this.reconnectDelay);
+	}
+
+	// ---- связи HP: characterId ↔ токен Atlas ----
+
+	/** Все открытые Atlas-вью с доступным стором. */
+	private atlasViews(): Array<{ view: AtlasViewLike; store: AtlasViewStore }> {
+		const out: Array<{ view: AtlasViewLike; store: AtlasViewStore }> = [];
+		try {
+			this.app.workspace.iterateAllLeaves((leaf) => {
+				const view = (leaf as { view?: unknown }).view as AtlasViewLike | undefined;
+				if (view?.getViewType?.() !== "atlas-vtt") return;
+				if (!view.store?.getState) return;
+				out.push({ view, store: view.store });
+			});
+		} catch {
+			/* Atlas может быть не установлен/не открыт */
+		}
+		return out;
+	}
+
+	/** Токены всех открытых Atlas-вью: tokenId → токен. */
+	getAtlasTokens(): Map<string, AtlasToken> {
+		const out = new Map<string, AtlasToken>();
+		for (const { store } of this.atlasViews()) {
+			const tokens = store.getState().objects?.tokens;
+			if (!tokens) continue;
+			for (const [id, tok] of Object.entries(tokens)) {
+				if (!tok || typeof tok !== "object") continue;
+				if (!out.has(id)) out.set(id, { ...tok, id: tok.id ?? id });
+			}
+		}
+		return out;
+	}
+
+	/** Выделенные в Atlas токены (по всем открытым вью). */
+	getSelectedAtlasTokens(): AtlasToken[] {
+		const out = new Map<string, AtlasToken>();
+		for (const { store } of this.atlasViews()) {
+			const st = store.getState();
+			const ids = st.selectedIds ?? [];
+			const tokens = st.objects?.tokens ?? {};
+			for (const id of ids) {
+				const tok = tokens[id];
+				if (tok) out.set(id, { ...tok, id: tok.id ?? id });
+			}
+		}
+		return [...out.values()];
+	}
+
+	/** Известные персонажи LSS: roster, снимки и уже существующие связи. */
+	getKnownCharacterIds(): string[] {
+		return [...new Set([...this.roster.keys(), ...this.charInfo.keys(), ...Object.keys(this.settings.hpLinks)])];
+	}
+
+	getCharacterName(characterId: string): string {
+		return this.roster.get(characterId) ?? this.charInfo.get(characterId)?.name ?? characterId;
+	}
+
+	/** Порог критического попадания для персонажа (натуральная d20 и выше). */
+	getCritThreshold(characterId: string): number {
+		const v = this.settings.critRanges?.[characterId];
+		return typeof v === "number" && v >= 18 && v <= 20 ? Math.floor(v) : 20;
+	}
+
+	/** Установить ручной порог крита: 20 — обычный, 19 — Improved Critical, 18 — Superior Critical. */
+	setCritThreshold(characterId: string, threshold: number): void {
+		const t = Math.max(18, Math.min(20, Math.floor(threshold)));
+		this.settings.critRanges = this.settings.critRanges ?? {};
+		if (t === 20) delete this.settings.critRanges[characterId];
+		else this.settings.critRanges[characterId] = t;
+		void this.saveSettings();
+		this.log(`крит: ${this.getCharacterName(characterId)} — порог ${t} (натуральная ${t}–20)`);
+	}
+
+	private warnHpOnce(key: string, text: string) {
+		if (this.hpWarned.has(key)) return;
+		this.hpWarned.add(key);
+		if (this.hpWarned.size > 200) this.hpWarned = new Set([...this.hpWarned].slice(-100));
+		this.log(text);
+	}
+
+	/** Единый формат строки журнала для каждого применённого изменения синхронизации. */
+	private logApply(params: {
+		characterId: string;
+		tokenId?: string;
+		field: string;
+		before: string;
+		after: string;
+		source: string;
+		requestId?: string;
+	}): void {
+		const name = this.getCharacterName(params.characterId);
+		const tok = params.tokenId ? this.getAtlasTokens().get(params.tokenId) : undefined;
+		const tokenLabel = tok?.name
+			? `«${tok.name}» [${params.tokenId}]`
+			: params.tokenId
+				? `[${params.tokenId}]`
+				: "—";
+		this.log(
+			`применено · ${params.field} · персонаж «${name}» [${params.characterId}] → токен ${tokenLabel}: ` +
+				`${params.before} → ${params.after} · источник: ${params.source} · ` +
+				`requestId: ${params.requestId ?? "—"}`,
+		);
+	}
+
+	/** Автопривязка: имя персонажа LSS ↔ единственный токен Atlas с тем же именем. */
+	private autoLinkCharacter(characterId: string, nameHint?: string) {
+		if (!characterId || this.settings.hpLinks[characterId]) return;
+		const name = nameHint ?? this.roster.get(characterId) ?? this.charInfo.get(characterId)?.name ?? "";
+		if (!name) return;
+		const tokens = this.getAtlasTokens();
+		if (tokens.size === 0) return;
+		const target = normName(name);
+		const matches = [...tokens.values()].filter((t) => t.name && normName(t.name) === target);
+		if (matches.length !== 1) {
+			if (matches.length > 1) {
+				this.warnHpOnce(
+					`ambig:${characterId}`,
+					`hp-связь: ${name} — подходящих токенов ${matches.length}, автопривязка пропущена`,
+				);
+			}
+			return;
+		}
+		const tok = matches[0];
+		if (!tok.id) return;
+		const busy = Object.entries(this.settings.hpLinks).find(([cid, l]) => l.tokenId === tok.id && cid !== characterId);
+		if (busy) {
+			this.warnHpOnce(
+				`busy:${characterId}:${tok.id}`,
+				`hp-связь: ${name} — токен ${tok.id} уже связан с «${this.getCharacterName(busy[0])}», автопривязка пропущена`,
+			);
+			return;
+		}
+		this.settings.hpLinks[characterId] = { tokenId: tok.id, statblockPath: tok.statblockPath };
+		void this.saveSettings();
+		this.log(
+			`hp-связь: ${name} → токен ${tok.name ?? tok.id} [${tok.id}]` +
+				`${tok.statblockPath ? ` (${tok.statblockPath})` : ""} — автопривязка`,
+		);
+	}
+
+	private autoLinkAll() {
+		const ids = new Set([...this.roster.keys(), ...this.charInfo.keys()]);
+		for (const id of ids) this.autoLinkCharacter(id);
+	}
+
+	/** Помечать «сироту»: связь указывает на токен, которого нет на открытых сценах. */
+	private checkHpLinkOrphans() {
+		const entries = Object.entries(this.settings.hpLinks);
+		if (entries.length === 0) return;
+		const tokens = this.getAtlasTokens();
+		if (tokens.size === 0) return;
+		for (const [characterId, link] of entries) {
+			if (tokens.has(link.tokenId)) continue;
+			this.warnHpOnce(
+				`orphan:${characterId}:${link.tokenId}`,
+				`hp-связь: ${this.getCharacterName(characterId)} → токен ${link.tokenId} не найден на открытых сценах (сирота)`,
+			);
+		}
+	}
+
+	/** Применить HP из снимка LSS к связанному токену Atlas (только LSS → Atlas). */
+	private syncHpFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		hp: { current?: number; max?: number; temp?: number } | undefined,
+		force = false,
+	) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (!hp || typeof hp.current !== "number" || typeof hp.max !== "number") return;
+		// 0/0 означает, что HP в листе ещё не заданы: не пишем нулевой максимум в токен.
+		if (hp.max <= 0) return;
+		// Идёт команда Atlas → LSS или ждём решения мастера: не перетираем токен снимком.
+		if (link.pending || link.awaitingDecision) return;
+		if (meta.freshness && meta.freshness !== "current") {
+			this.warnHpOnce(
+				`hp-fresh:${characterId}:${meta.snapshotVersion ?? meta.freshness}`,
+				`hp: ${this.getCharacterName(characterId)} — снимок ${meta.freshness}, пропуск`,
+			);
+			return;
+		}
+		const version = meta.snapshotVersion ?? undefined;
+		if (version && link.lastSnapshotVersion) {
+			const prev = Date.parse(link.lastSnapshotVersion);
+			const cur = Date.parse(version);
+			if (!Number.isNaN(prev) && !Number.isNaN(cur) && cur < prev) {
+				this.warnHpOnce(
+					`hp-old:${characterId}:${version}`,
+					`hp: ${this.getCharacterName(characterId)} — устаревший снимок ${version}, пропуск`,
+				);
+				return;
+			}
+		}
+		// После saved-команды ждём снимок не старше serverVersion из квитанции.
+		if (version && link.minSnapshotVersion) {
+			const min = Date.parse(link.minSnapshotVersion);
+			const cur = Date.parse(version);
+			if (!Number.isNaN(min) && !Number.isNaN(cur)) {
+				if (cur < min) return;
+				link.minSnapshotVersion = undefined;
+			}
+		}
+		const snapHp = {
+			current: hp.current,
+			max: hp.max,
+			temp: typeof hp.temp === "number" && Number.isFinite(hp.temp) ? Math.max(0, Math.floor(hp.temp)) : (link.lastHpTemp ?? 0),
+		};
+		if (link.localChange) {
+			const lc = link.localChange;
+			if (lc.current === snapHp.current && lc.max === snapHp.max && lc.temp === snapHp.temp) {
+				link.localChange = undefined;
+				void this.saveSettings();
+			} else {
+				// Лист открылся, но его HP не совпадают с изменением из Atlas:
+				// не перетираем токен молча, спрашиваем мастера.
+				link.localChange = undefined;
+				link.awaitingDecision = true;
+				void this.saveSettings();
+				this.log(
+					`hp: ${this.getCharacterName(characterId)} — HP в Atlas (${lc.current}/${lc.max}` +
+						`${lc.temp > 0 ? ` · temp ${lc.temp}` : ""}) и LSS (${snapHp.current}/${snapHp.max}` +
+						`${snapHp.temp > 0 ? ` · temp ${snapHp.temp}` : ""}) расходятся — спрашиваю мастера`,
+				);
+				this.queueHpMismatch({
+					characterId,
+					name: this.getCharacterName(characterId),
+					tokenId: link.tokenId,
+					lss: snapHp,
+					atlas: { current: lc.current, max: lc.max, temp: lc.temp },
+					snapshotVersion: meta.snapshotVersion ?? undefined,
+					freshness: meta.freshness,
+				});
+				return;
+			}
+		}
+		if (!this.settings.hpSyncLssToAtlas && !force) {
+			// LSS → Atlas выключено: токен не меняем, но базовые значения снимка
+			// сохраняем, чтобы независимо работало обратное направление Atlas → LSS.
+			let baseChanged = false;
+			if (link.lastHpCurrent !== snapHp.current) {
+				link.lastHpCurrent = snapHp.current;
+				baseChanged = true;
+			}
+			if (link.lastHpMax !== snapHp.max) {
+				link.lastHpMax = snapHp.max;
+				baseChanged = true;
+			}
+			if (link.lastHpTemp !== snapHp.temp) {
+				link.lastHpTemp = snapHp.temp;
+				baseChanged = true;
+			}
+			if (version !== undefined && link.lastSnapshotVersion !== version) {
+				link.lastSnapshotVersion = version;
+				baseChanged = true;
+			}
+			if (link.minSnapshotVersion) {
+				link.minSnapshotVersion = undefined;
+				baseChanged = true;
+			}
+			if (baseChanged) void this.saveSettings();
+			return;
+		}
+		const target = { current: hp.current, max: hp.max };
+		for (const { view, store } of this.atlasViews()) {
+			const state = store.getState();
+			const tok = state.objects?.tokens?.[link.tokenId];
+			if (!tok) continue;
+			const cur = readAtlasTokenHp(tok);
+			const maxOverridden = (tok.overriddenMax ?? []).includes(ATLAS_HP_KEY);
+			const same = !!cur && cur.current === target.current && cur.max === target.max && maxOverridden;
+			let changed = false;
+			const hpChanged = !same;
+			if (hpChanged) {
+				if (typeof state.updateToken !== "function") {
+					this.warnHpOnce(
+						`hp-no-update:${link.tokenId}`,
+						`hp: ${this.getCharacterName(characterId)} — store.updateToken недоступен`,
+					);
+					return;
+				}
+				const patch = buildAtlasHpPatch(tok, target, true);
+				// Эхо-щит: фиксируем значение ДО записи в стор, чтобы подписка не приняла
+				// собственную запись моста за изменение HP из Atlas.
+				link.lastHpCurrent = target.current;
+				link.lastHpMax = target.max;
+				state.updateToken(link.tokenId, patch as unknown as Record<string, unknown>);
+				changed = true;
+			} else {
+				if (link.lastHpCurrent !== target.current) {
+					link.lastHpCurrent = target.current;
+					changed = true;
+				}
+				if (link.lastHpMax !== target.max) {
+					link.lastHpMax = target.max;
+					changed = true;
+				}
+			}
+			// Временные HP Atlas не хранит; их ведёт Atlas Combat Companion (settings.tempHp).
+			let tempChanged = false;
+			let prevTemp = this.readCcTemp(view, link.tokenId);
+			if (prevTemp === null) prevTemp = link.lastHpTemp ?? 0;
+			let nextTemp: number | null = null;
+			if (typeof hp.temp === "number" && Number.isFinite(hp.temp)) {
+				const temp = Math.max(0, Math.floor(hp.temp));
+				const res = this.syncTempHpToCC(view, link.tokenId, temp);
+				if (res === "changed") {
+					link.lastHpTemp = temp;
+					changed = true;
+					tempChanged = true;
+					nextTemp = temp;
+				} else if (res === "same") {
+					if (link.lastHpTemp !== temp) {
+						link.lastHpTemp = temp;
+						changed = true;
+					}
+				} else {
+					this.warnHpOnce(
+						"temp-no-cc",
+						"hp: временные HP не синхронизируются — Atlas Combat Companion недоступен",
+					);
+				}
+			}
+			if (version !== undefined && link.lastSnapshotVersion !== version) {
+				link.lastSnapshotVersion = version;
+				changed = true;
+			}
+			if (tok.statblockPath && link.statblockPath !== tok.statblockPath) {
+				link.statblockPath = tok.statblockPath;
+				changed = true;
+			}
+			if (changed) void this.saveSettings();
+			if (hpChanged || tempChanged) {
+				const before =
+					`${cur ? `${cur.current}/${cur.max}` : "—"}` +
+					(tempChanged ? ` · temp ${prevTemp}` : "");
+				const after =
+					`${target.current}/${target.max}` +
+					(tempChanged ? ` · temp ${nextTemp ?? 0}` : "");
+				this.logApply({
+					characterId,
+					tokenId: link.tokenId,
+					field: hpChanged && tempChanged ? "HP и temp HP" : hpChanged ? "HP" : "temp HP",
+					before,
+					after,
+					source: version ? `LSS-снимок v ${version}` : "LSS-снимок",
+				});
+			}
+			return;
+		}
+		this.warnHpOnce(
+			`orphan:${characterId}:${link.tokenId}`,
+			`hp-связь: ${this.getCharacterName(characterId)} → токен ${link.tokenId} не найден на открытых сценах (сирота)`,
+		);
+	}
+
+	// ---- Ячейки заклинаний LSS → Atlas Statblock (cast_level) ----
+
+	private warnSlotOnce(key: string, text: string) {
+		if (this.slotWarned.has(key)) return;
+		this.slotWarned.add(key);
+		if (this.slotWarned.size > 200) this.slotWarned = new Set([...this.slotWarned].slice(-100));
+		this.log(text);
+	}
+
+	/** Применить потраченные ячейки из снимка LSS к полю cast_level статблока (только LSS → Atlas). */
+	private syncSpellSlotsFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		spellSlots: LssSpellSlot[] | undefined,
+		spellPactSlots: LssSpellSlot[] | undefined,
+	) {
+		if (!this.settings.syncSpellSlots) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (meta.freshness && meta.freshness !== "current") {
+			this.warnSlotOnce(
+				`slot-fresh:${characterId}:${meta.snapshotVersion ?? meta.freshness}`,
+				`ячейки: ${this.getCharacterName(characterId)} — снимок ${meta.freshness}, пропуск`,
+			);
+			return;
+		}
+		const version = meta.snapshotVersion ?? undefined;
+		if (version) {
+			const prev = this.slotVersions.get(characterId);
+			const curTs = Date.parse(version);
+			const prevTs = prev ? Date.parse(prev) : NaN;
+			if (!Number.isNaN(curTs) && !Number.isNaN(prevTs) && curTs < prevTs) return;
+		}
+		let path = link.statblockPath;
+		if (!path) {
+			const tok = this.getAtlasTokens().get(link.tokenId);
+			if (tok?.statblockPath) {
+				path = tok.statblockPath;
+				link.statblockPath = path;
+				void this.saveSettings();
+			}
+		}
+		if (!path) return;
+
+		const levels = new Map<number, { amount: number; used: number }>();
+		if (Array.isArray(spellSlots)) {
+			spellSlots.forEach((slot, index) => {
+				if (!slot) return;
+				const amount = Number(slot.amount);
+				const filled = Number(slot.filled);
+				if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(filled)) return;
+				const rawLevel = Number(slot.level);
+				const level =
+					Number.isInteger(rawLevel) && rawLevel >= 1 && rawLevel <= 9
+						? rawLevel
+						: index + 1;
+				if (level < 1 || level > 9) return;
+				const used = Math.max(0, Math.min(amount, amount - filled));
+				levels.set(level, { amount, used });
+			});
+		}
+		let pact: { amount: number; used: number } | undefined;
+		if (Array.isArray(spellPactSlots)) {
+			let amount = 0;
+			let filled = 0;
+			for (const slot of spellPactSlots) {
+				if (!slot) continue;
+				const a = Number(slot.amount);
+				const f = Number(slot.filled);
+				if (!Number.isFinite(a) || a <= 0 || !Number.isFinite(f)) continue;
+				amount += a;
+				filled += f;
+			}
+			if (amount > 0) {
+				pact = { amount, used: Math.max(0, Math.min(amount, amount - filled)) };
+			}
+		}
+		if (levels.size === 0 && !pact) return;
+
+		const signature = JSON.stringify({
+			levels: [...levels.entries()]
+				.sort((a, b) => a[0] - b[0])
+				.map(([level, v]) => [level, v.used]),
+			pact: pact ? [pact.used] : null,
+		});
+		const sigKey = `${characterId}:${path}`;
+		if (this.slotSignatures.get(sigKey) === signature) {
+			if (version) this.slotVersions.set(characterId, version);
+			return;
+		}
+		this.slotWritePending.set(characterId, {
+			characterId,
+			name: this.getCharacterName(characterId),
+			path,
+			levels,
+			pact,
+			version,
+			signature,
+			sigKey,
+		});
+		void this.drainSpellSlotWrites(characterId);
+	}
+
+	private async drainSpellSlotWrites(characterId: string) {
+		if (this.slotWriteRunning.has(characterId)) return;
+		this.slotWriteRunning.add(characterId);
+		try {
+			while (this.slotWritePending.has(characterId)) {
+				const job = this.slotWritePending.get(characterId);
+				this.slotWritePending.delete(characterId);
+				if (!job) continue;
+				try {
+					await this.applySpellSlotWrite(job);
+				} catch (e) {
+					this.warnSlotOnce(
+						`slot-write-err:${job.path}:${String(e)}`,
+						`ячейки: ошибка записи ${job.path}: ${String(e)}`,
+					);
+				}
+			}
+		} finally {
+			this.slotWriteRunning.delete(characterId);
+		}
+	}
+
+	/** Имена токенов, привязанных к статблоку на открытых сценах. */
+	private captureStatblockTokenNames(path: string): Map<string, string> {
+		const out = new Map<string, string>();
+		const stores = new Set<AtlasViewStore>();
+		for (const { store } of this.atlasViews()) stores.add(store);
+		for (const store of stores) {
+			const tokens = store.getState().objects?.tokens;
+			if (!tokens) continue;
+			for (const [tokenId, tok] of Object.entries(tokens)) {
+				if (!tok || tok.statblockPath !== path) continue;
+				if (typeof tok.name === "string" && tok.name.length > 0 && !out.has(tokenId)) {
+					out.set(tokenId, tok.name);
+				}
+			}
+		}
+		return out;
+	}
+
+	/** Временно вернуть имена токенов, если синхронизация статблока Atlas их перезаписала. */
+	private protectStatblockTokenNames(path: string, originalNames: Map<string, string>) {
+		const restore = () => {
+			const stores = new Set<AtlasViewStore>();
+			for (const { store } of this.atlasViews()) stores.add(store);
+			for (const store of stores) {
+				const state = store.getState();
+				const tokens = state.objects?.tokens;
+				if (!tokens || typeof state.updateToken !== "function") continue;
+				for (const [tokenId, original] of originalNames) {
+					const tok = tokens[tokenId];
+					if (!tok || tok.statblockPath !== path) continue;
+					if (typeof tok.name === "string" && tok.name !== original) {
+						state.updateToken(tokenId, { name: original });
+					}
+				}
+			}
+		};
+		const unsubs: Array<() => void> = [];
+		const stores = new Set<AtlasViewStore>();
+		for (const { store } of this.atlasViews()) stores.add(store);
+		for (const store of stores) {
+			if (typeof store.subscribe !== "function") continue;
+			const unsub = store.subscribe(() => {
+				// Не вызываем updateToken прямо внутри listener: даём стору завершить уведомление.
+				window.setTimeout(restore, 0);
+			});
+			if (typeof unsub === "function") unsubs.push(unsub);
+		}
+		const timers: number[] = [];
+		const cleanup = () => {
+			for (const t of timers) window.clearTimeout(t);
+			for (const unsub of unsubs) {
+				try {
+					unsub();
+				} catch {
+					/* ignore */
+				}
+			}
+			this.slotNameGuards.delete(cleanup);
+		};
+		this.slotNameGuards.add(cleanup);
+		// Atlas читает статблок и обновляет токены асинхронно — проверяем несколько раз.
+		for (const delay of [50, 200, 500, 1000, 1800, 2500, 3500]) {
+			timers.push(window.setTimeout(restore, delay));
+		}
+		timers.push(window.setTimeout(cleanup, 4200));
+	}
+
+	private async applySpellSlotWrite(job: SpellSlotSyncJob) {
+		const file = this.app.vault.getAbstractFileByPath(job.path);
+		if (!(file instanceof TFile)) {
+			this.warnSlotOnce(`slot-missing:${job.path}`, `ячейки: статблок не найден — ${job.path}`);
+			return;
+		}
+		// AtlasVTT пересинхронизирует связанный токен при любом изменении заметки статблока
+		// и перезаписывает имя токена значением name/display-name статблока. Запоминаем текущие
+		// имена и возвращаем их после записи, чтобы cast_level не переименовывал токены.
+		const originalNames = this.captureStatblockTokenNames(job.path);
+		if (originalNames.size > 0) this.protectStatblockTokenNames(job.path, originalNames);
+		let changed = false;
+		const changes: Array<{ label: string; before: string; after: string }> = [];
+		const warnings: string[] = [];
+		await this.app.fileManager.processFrontMatter(file, (fm) => {
+			const rows = Array.isArray(fm.cast_level) ? (fm.cast_level as unknown[]) : null;
+			if (!rows) {
+				warnings.push("в статблоке нет поля cast_level");
+				return;
+			}
+			const byLevel = new Map<number, Record<string, unknown>>();
+			let pactRow: Record<string, unknown> | undefined;
+			rows.forEach((raw, index) => {
+				if (!raw || typeof raw !== "object") return;
+				const row = raw as Record<string, unknown>;
+				const rowName = typeof row.name === "string" ? row.name : "";
+				if (/пакт|pact/i.test(rowName)) {
+					if (!pactRow) pactRow = row;
+					return;
+				}
+				const m = /(\d+)/.exec(rowName);
+				const level = m ? Number(m[1]) : index + 1;
+				if (!byLevel.has(level)) byLevel.set(level, row);
+			});
+			for (const [level, target] of job.levels) {
+				const row = byLevel.get(level);
+				if (!row) {
+					warnings.push(`нет строки для ${level} круга`);
+					continue;
+				}
+				const label =
+					typeof row.name === "string" && row.name.trim() ? row.name.trim() : `${level} круг`;
+				const max = typeof row.max === "number" && Number.isFinite(row.max) ? row.max : 0;
+				if (max <= 0) {
+					warnings.push(`${label}: max=0, пропуск`);
+					continue;
+				}
+				const used = Math.max(0, Math.min(max, target.used));
+				const oldUsed =
+					typeof row.used === "number" && Number.isFinite(row.used) ? row.used : 0;
+				if (oldUsed !== used) {
+					row.used = used;
+					changed = true;
+					changes.push({
+						label,
+						before: `${max - oldUsed}/${max}`,
+						after: `${max - used}/${max}`,
+					});
+				}
+			}
+			if (job.pact) {
+				if (!pactRow) {
+					warnings.push("ячейки пакта: в cast_level нет строки «Пакт»");
+				} else {
+					const row = pactRow;
+					const label =
+						typeof row.name === "string" && row.name.trim() ? row.name.trim() : "Пакт";
+					const max = typeof row.max === "number" && Number.isFinite(row.max) ? row.max : 0;
+					if (max <= 0) {
+						warnings.push(`${label}: max=0, пропуск`);
+					} else {
+						const used = Math.max(0, Math.min(max, job.pact.used));
+						const oldUsed =
+							typeof row.used === "number" && Number.isFinite(row.used) ? row.used : 0;
+						if (oldUsed !== used) {
+							row.used = used;
+							changed = true;
+							changes.push({
+								label,
+								before: `${max - oldUsed}/${max}`,
+								after: `${max - used}/${max}`,
+							});
+						}
+					}
+				}
+			}
+		});
+		for (const w of warnings) {
+			this.warnSlotOnce(`slot-warn:${job.characterId}:${job.path}:${w}`, `ячейки: ${job.name} — ${w}`);
+		}
+		if (job.version) this.slotVersions.set(job.characterId, job.version);
+		this.slotSignatures.set(job.sigKey, job.signature);
+		if (changed && changes.length > 0) {
+			const link = this.settings.hpLinks[job.characterId];
+			this.logApply({
+				characterId: job.characterId,
+				tokenId: link?.tokenId,
+				field: "ячейки заклинаний",
+				before: changes.map((c) => `${c.label}: ${c.before}`).join("; "),
+				after: changes.map((c) => `${c.label}: ${c.after}`).join("; "),
+				source: job.version ? `LSS-снимок v ${job.version}` : "LSS-снимок",
+			});
+		}
+	}
+
+	// ---- Состояния (conditions) и истощение: маппинг и синхронизация ----
+
+	/** Проверка, является ли строка допустимым кодом состояния LSS. */
+	isLssConditionCode(code: string): boolean {
+		return LSS_CONDITION_SET.has(code);
+	}
+
+	/** Допустимый код в ручной карте соответствий: состояние LSS или специальное "exhaustion". */
+	isSupportedConditionMapCode(code: string): boolean {
+		return LSS_CONDITION_SET.has(code) || code === "exhaustion";
+	}
+
+	private atlasConditionToLss(atlasId: string): string | null {
+		const override = this.settings.conditionMap?.[atlasId];
+		if (override && LSS_CONDITION_SET.has(override)) return override;
+		if (atlasId.startsWith("dnd5e-")) {
+			const code = atlasId.slice("dnd5e-".length);
+			if (LSS_CONDITION_SET.has(code)) return code;
+		}
+		return null;
+	}
+
+	private lssConditionToAtlasId(code: string): string | null {
+		if (!LSS_CONDITION_SET.has(code)) return null;
+		const map = this.settings.conditionMap ?? {};
+		for (const [atlasId, mapped] of Object.entries(map)) {
+			if (mapped === code) return atlasId;
+		}
+		return `dnd5e-${code}`;
+	}
+
+	private atlasExhaustionId(): string {
+		const map = this.settings.conditionMap ?? {};
+		for (const [atlasId, mapped] of Object.entries(map)) {
+			if (mapped === "exhaustion") return atlasId;
+		}
+		return ATLAS_EXHAUSTION_ID;
+	}
+
+	private isAtlasExhaustionId(id: string): boolean {
+		return id === ATLAS_EXHAUSTION_ID || id === "exhaustion" || id === this.atlasExhaustionId();
+	}
+
+	/** Уровень истощения из токена Atlas (conditionValues, по умолчанию 1 при наличии состояния). */
+	private readAtlasExhaustion(token: AtlasToken | undefined): number {
+		if (!token) return 0;
+		const exId = (token.conditions ?? []).find((id) => this.isAtlasExhaustionId(id));
+		if (!exId) return 0;
+		const raw = Number(token.conditionValues?.[exId]);
+		if (!Number.isFinite(raw)) return 1;
+		return Math.max(0, Math.min(6, Math.floor(raw)));
+	}
+
+	private clampExhaustion(value: number): number {
+		return Math.max(0, Math.min(6, Math.floor(value)));
+	}
+
+	private atlasConditionsToLssCodes(ids: string[] | undefined): string[] {
+		const out = new Set<string>();
+		for (const id of ids ?? []) {
+			const code = this.atlasConditionToLss(id);
+			if (code) out.add(code);
+		}
+		return [...out].sort();
+	}
+
+	private sameCodeList(a: string[] | undefined, b: string[] | undefined): boolean {
+		const aa = [...new Set(a ?? [])].sort();
+		const bb = [...new Set(b ?? [])].sort();
+		return aa.length === bb.length && aa.every((x, i) => x === bb[i]);
+	}
+
+	/** Собрать патч conditions/conditionValues токена: неуправляемые Atlas-условия сохраняются. */
+	private buildAtlasConditionsPatch(
+		token: AtlasToken,
+		lssCodes: string[],
+		exhaustion?: number,
+	): Record<string, unknown> | null {
+		const current = token.conditions ?? [];
+		const mappedIds = new Set<string>();
+		for (const code of lssCodes) {
+			const id = this.lssConditionToAtlasId(code);
+			if (id) mappedIds.add(id);
+		}
+		const manageExhaustion = typeof exhaustion === "number" && Number.isFinite(exhaustion);
+		const unmapped = current.filter(
+			(id) => !this.atlasConditionToLss(id) && !(manageExhaustion && this.isAtlasExhaustionId(id)),
+		);
+		const desired = new Set<string>([...unmapped, ...mappedIds]);
+		const currentValues = token.conditionValues ?? {};
+		let valuesChanged = false;
+		const nextValues: Record<string, number | undefined> = { ...currentValues };
+
+		if (manageExhaustion) {
+			const level = this.clampExhaustion(exhaustion as number);
+			const exId = this.atlasExhaustionId();
+			if (level > 0) {
+				desired.add(exId);
+				const prevValue = token.conditionValues?.[exId] ?? (current.includes(exId) ? 1 : undefined);
+				if (prevValue !== level) valuesChanged = true;
+				nextValues[exId] = level;
+			} else {
+				desired.delete(exId);
+				if (current.includes(exId) || exId in currentValues) valuesChanged = true;
+				delete nextValues[exId];
+			}
+		}
+
+		const currentSet = new Set(current);
+		const conditionsChanged = !(
+			desired.size === currentSet.size && [...desired].every((id) => currentSet.has(id))
+		);
+		if (!conditionsChanged && !valuesChanged) return null;
+		const patch: Record<string, unknown> = {};
+		if (conditionsChanged) patch.conditions = [...desired];
+		if (valuesChanged) patch.conditionValues = nextValues;
+		return patch;
+	}
+
+	/** Записать условия/истощение токена по данным LSS (эхо-щит: last* ставим до записи). */
+	private applyConditionsToToken(link: HpLink, lssCodes: string[], exhaustion?: number): boolean {
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (!ctx) return false;
+		const state = ctx.store.getState();
+		if (typeof state.updateToken !== "function") return false;
+		const patch = this.buildAtlasConditionsPatch(ctx.token, lssCodes, exhaustion);
+		link.lastConditions = [...new Set(lssCodes)].sort();
+		if (typeof exhaustion === "number" && Number.isFinite(exhaustion)) {
+			link.lastExhaustion = this.clampExhaustion(exhaustion);
+		}
+		if (!patch) return false;
+		state.updateToken(link.tokenId, patch);
+		return true;
+	}
+
+	private applyConditionResult(link: HpLink, code: string, active: boolean) {
+		const set = new Set(link.lastConditions ?? []);
+		if (active) set.add(code);
+		else set.delete(code);
+		link.lastConditions = [...set].sort();
+	}
+
+	/** LSS → Atlas: применить состояния и истощение из снимка к связанному токену. */
+	private syncConditionsFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		statuses: Array<{ kind?: string; id?: string; name?: string; locked?: boolean }> | undefined,
+		exhaustion?: number,
+	) {
+		if (!this.settings.syncConditions) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (link.pending?.kind === "condition" || link.pending?.kind === "exhaustion") return;
+		if (!Array.isArray(statuses)) return;
+		if (meta.freshness && meta.freshness !== "current") return;
+		const version = meta.snapshotVersion ?? undefined;
+		if (version && link.lastConditionsVersion) {
+			const prev = Date.parse(link.lastConditionsVersion);
+			const cur = Date.parse(version);
+			if (!Number.isNaN(prev) && !Number.isNaN(cur) && cur < prev) return;
+		}
+		const lssCodes = [
+			...new Set(
+				statuses
+					.filter((s) => s && s.kind === "condition" && typeof s.id === "string" && LSS_CONDITION_SET.has(s.id))
+					.map((s) => s.id as string),
+			),
+		].sort();
+		const hasExhaustion = typeof exhaustion === "number" && Number.isFinite(exhaustion);
+		const lssExhaustion = hasExhaustion ? this.clampExhaustion(exhaustion as number) : undefined;
+
+		if (link.localConditions) {
+			if (this.sameCodeList(link.localConditions, lssCodes)) {
+				link.localConditions = undefined;
+				void this.saveSettings();
+			} else {
+				// Лист открылся/изменился: не перетираем токен, а досылаем изменения в LSS.
+				link.localConditions = undefined;
+				void this.saveSettings();
+				this.log(`состояния: ${this.getCharacterName(characterId)} — лист доступен, досылаю состояния в LSS`);
+				this.scheduleAtlasHpCheck(characterId, 150);
+				return;
+			}
+		}
+
+		if (lssExhaustion !== undefined && link.localExhaustion !== undefined) {
+			if (link.localExhaustion === lssExhaustion) {
+				link.localExhaustion = undefined;
+				void this.saveSettings();
+			} else {
+				link.localExhaustion = undefined;
+				void this.saveSettings();
+				this.log(`истощение: ${this.getCharacterName(characterId)} — лист доступен, досылаю уровень в LSS`);
+				this.scheduleAtlasHpCheck(characterId, 150);
+				return;
+			}
+		}
+
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (!ctx) return;
+		const prevConditions = link.lastConditions;
+		const prevExhaustion = link.lastExhaustion;
+		const prevVersion = link.lastConditionsVersion;
+		const patch = this.buildAtlasConditionsPatch(ctx.token, lssCodes, lssExhaustion);
+		// Эхо-щит: фиксируем состояние до записи в стор.
+		link.lastConditions = lssCodes;
+		if (lssExhaustion !== undefined) link.lastExhaustion = lssExhaustion;
+		if (version) link.lastConditionsVersion = version;
+		if (patch) {
+			const beforeConditions = this.atlasConditionsToLssCodes(ctx.token.conditions);
+			const beforeExhaustion = this.readAtlasExhaustion(ctx.token);
+			ctx.store.getState().updateToken?.(link.tokenId, patch);
+			const beforeText =
+				`состояния: ${beforeConditions.length ? beforeConditions.join(", ") : "—"}` +
+				(lssExhaustion !== undefined ? ` · истощение ${beforeExhaustion}` : "");
+			const afterText =
+				`состояния: ${lssCodes.length ? lssCodes.join(", ") : "—"}` +
+				(lssExhaustion !== undefined ? ` · истощение ${lssExhaustion}` : "");
+			this.logApply({
+				characterId,
+				tokenId: link.tokenId,
+				field: "состояния",
+				before: beforeText,
+				after: afterText,
+				source: version ? `LSS-снимок v ${version}` : "LSS-снимок",
+			});
+		}
+		if (
+			!this.sameCodeList(prevConditions, lssCodes) ||
+			prevExhaustion !== link.lastExhaustion ||
+			prevVersion !== link.lastConditionsVersion
+		) {
+			void this.saveSettings();
+		}
+	}
+
+	/** Atlas → LSS: отправить разницу состояний командами condition.add/remove. */
+	private async evaluateConditionsToLss(characterId: string) {
+		if (!this.settings.syncConditions) return;
+		if (!this.connected) return;
+		if (!this.hpCommandCreds()) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link || link.pending || link.awaitingDecision) return;
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (!ctx) return;
+		if (!link.lastConditions) return;
+		const atlasCodes = this.atlasConditionsToLssCodes(ctx.token.conditions);
+		if (link.localConditions) {
+			if (!this.sameCodeList(link.localConditions, atlasCodes)) {
+				link.localConditions = atlasCodes;
+				void this.saveSettings();
+			}
+			return;
+		}
+		const lss = new Set(link.lastConditions);
+		const atlas = new Set(atlasCodes);
+		const toRemove = [...lss].filter((c) => !atlas.has(c)).sort();
+		const toAdd = [...atlas].filter((c) => !lss.has(c)).sort();
+		if (toRemove.length === 0 && toAdd.length === 0) return;
+		if (toRemove.length > 0) {
+			const code = toRemove[0];
+			this.sendHpCommand(
+				characterId,
+				link,
+				{ type: "condition.remove", condition: code },
+				"condition",
+				{ condition: { code, active: false }, baseVersion: link.lastConditionsVersion },
+			);
+			return;
+		}
+		const code = toAdd[0];
+		this.sendHpCommand(
+			characterId,
+			link,
+			{ type: "condition.add", condition: code },
+			"condition",
+			{ condition: { code, active: true }, baseVersion: link.lastConditionsVersion },
+		);
+	}
+
+	/** Atlas → LSS: синхронизировать уровень истощения командой exhaustion.set. */
+	private async evaluateExhaustionToLss(characterId: string) {
+		if (!this.settings.syncConditions) return;
+		if (!this.connected) return;
+		if (!this.hpCommandCreds()) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link || link.pending || link.awaitingDecision) return;
+		if (typeof link.lastExhaustion !== "number") return;
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (!ctx) return;
+		const atlasLevel = this.readAtlasExhaustion(ctx.token);
+		if (link.localExhaustion !== undefined) {
+			if (link.localExhaustion !== atlasLevel) {
+				link.localExhaustion = atlasLevel;
+				void this.saveSettings();
+			}
+			return;
+		}
+		if (atlasLevel === link.lastExhaustion) return;
+		this.sendHpCommand(
+			characterId,
+			link,
+			{ type: "exhaustion.set", value: atlasLevel },
+			"exhaustion",
+			{ exhaustion: { level: atlasLevel }, baseVersion: link.lastConditionsVersion },
+		);
+	}
+
+	/** Записать временные HP в Atlas Combat Companion для токена (его настройки и оверлей). */
+	private syncTempHpToCC(view: unknown, tokenId: string, temp: number): "changed" | "same" | "unavailable" {
+		const cc = getAtlasCombatCompanion(this.app);
+		if (!cc || typeof cc.setTemp !== "function") return "unavailable";
+		let current = 0;
+		try {
+			if (typeof cc.getTemp === "function") current = Number(cc.getTemp(view, tokenId)) || 0;
+		} catch {
+			current = 0;
+		}
+		if (current === temp) return "same";
+		try {
+			cc.setTemp(view, tokenId, temp);
+			return "changed";
+		} catch (e) {
+			console.warn("[LSS-Atlas] CC setTemp error", e);
+			return "unavailable";
+		}
+	}
+
+	// ---- HP Atlas → LSS: подписка, дельты, квитанции ----
+
+	/** Подписаться на изменения открытых Atlas-вью и проверить временные HP CC. */
+	private scanAtlasViews() {
+		const views = this.atlasViews();
+		const live = new Set<AtlasViewStore>();
+		for (const { store } of views) {
+			live.add(store);
+			if (this.viewSubs.has(store)) continue;
+			if (typeof store.subscribe !== "function") continue;
+			const unsub = store.subscribe((state, prev) => this.onAtlasStoreChange(state, prev));
+			if (typeof unsub === "function") this.viewSubs.set(store, unsub);
+		}
+		for (const [store, unsub] of [...this.viewSubs]) {
+			if (live.has(store)) continue;
+			try {
+				unsub();
+			} catch {
+				/* ignore */
+			}
+			this.viewSubs.delete(store);
+		}
+		this.pollAtlasHp();
+	}
+
+	/** Реакция на изменение стора Atlas: ищем HP связанных токенов. */
+	private onAtlasStoreChange(state: AtlasViewState, _prev: AtlasViewState) {
+		const hpEnabled = this.settings.hpSyncAtlasToLss;
+		const condEnabled = this.settings.syncConditions;
+		if (!hpEnabled && !condEnabled) return;
+		for (const [characterId, link] of Object.entries(this.settings.hpLinks)) {
+			if (link.pending) continue;
+			const tok = state.objects?.tokens?.[link.tokenId];
+			if (!tok) continue;
+			let schedule = false;
+			if (hpEnabled) {
+				const cur = readAtlasTokenHp(tok);
+				// Эхо-щит: запись из LSS уже отражена в lastHp* — обратно её не отправляем.
+				if (cur && (cur.current !== link.lastHpCurrent || cur.max !== (link.lastHpMax ?? cur.max))) {
+					schedule = true;
+				}
+			}
+			if (condEnabled && link.lastConditions) {
+				const codes = this.atlasConditionsToLssCodes(tok.conditions);
+				if (!this.sameCodeList(codes, link.lastConditions)) schedule = true;
+			}
+			if (condEnabled && link.lastExhaustion !== undefined) {
+				if (this.readAtlasExhaustion(tok) !== link.lastExhaustion) schedule = true;
+			}
+			if (schedule) this.scheduleAtlasHpCheck(characterId, 500);
+		}
+	}
+
+	/** Периодическая проверка: изменения temp HP в CC, HP и состояний. */
+	private pollAtlasHp() {
+		if ((!this.settings.hpSyncAtlasToLss && !this.settings.syncConditions) || !this.connected) return;
+		const cc = getAtlasCombatCompanion(this.app);
+		for (const [characterId, link] of Object.entries(this.settings.hpLinks)) {
+			if (link.pending) continue;
+			const ctx = this.findAtlasTokenContext(link.tokenId);
+			if (!ctx) continue;
+			let schedule = false;
+			if (this.settings.hpSyncAtlasToLss) {
+				const cur = readAtlasTokenHp(ctx.token);
+				if (cur && link.lastHpCurrent !== undefined && cur.current !== link.lastHpCurrent) schedule = true;
+				if (cc && link.lastHpTemp !== undefined) {
+					const temp = this.readCcTemp(ctx.view, link.tokenId);
+					if (temp !== null && temp !== link.lastHpTemp) schedule = true;
+				}
+			}
+			if (this.settings.syncConditions && link.lastConditions) {
+				const codes = this.atlasConditionsToLssCodes(ctx.token.conditions);
+				if (!this.sameCodeList(codes, link.lastConditions)) schedule = true;
+			}
+			if (this.settings.syncConditions && link.lastExhaustion !== undefined) {
+				if (this.readAtlasExhaustion(ctx.token) !== link.lastExhaustion) schedule = true;
+			}
+			if (schedule) this.scheduleAtlasHpCheck(characterId, 400);
+		}
+	}
+
+	private findAtlasTokenContext(tokenId: string): { view: AtlasViewLike; store: AtlasViewStore; token: AtlasToken } | null {
+		for (const { view, store } of this.atlasViews()) {
+			const tok = store.getState().objects?.tokens?.[tokenId];
+			if (tok) return { view, store, token: tok };
+		}
+		return null;
+	}
+
+	private readCcTemp(view: unknown, tokenId: string): number | null {
+		const cc = getAtlasCombatCompanion(this.app);
+		if (!cc || typeof cc.getTemp !== "function") return null;
+		try {
+			const n = Number(cc.getTemp(view, tokenId));
+			return Number.isFinite(n) ? n : null;
+		} catch {
+			return null;
+		}
+	}
+
+	private scheduleAtlasHpCheck(characterId: string, delay = 500) {
+		const key = `check:${characterId}`;
+		const old = this.hpTimers.get(key);
+		if (old !== undefined) window.clearTimeout(old);
+		const id = window.setTimeout(() => {
+			this.hpTimers.delete(key);
+			void this.evaluateAtlasToLss(characterId);
+			void this.evaluateConditionsToLss(characterId);
+			void this.evaluateExhaustionToLss(characterId);
+		}, delay);
+		this.hpTimers.set(key, id);
+	}
+
+	private hpCommandCreds(): { token: string; roomId: string } | null {
+		const token = this.settings.manualToken || this.settings.accessToken;
+		const roomId = this.settings.manualRoomId || this.settings.roomId;
+		return token && roomId ? { token, roomId } : null;
+	}
+
+	/** Сравнить состояние токена с последним известным состоянием LSS и отправить дельту. */
+	private async evaluateAtlasToLss(characterId: string) {
+		if (!this.settings.hpSyncAtlasToLss) return;
+		if (!this.connected) return;
+		if (!this.hpCommandCreds()) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link || link.pending || link.awaitingDecision) return;
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (!ctx) return;
+		const tokenHp = readAtlasTokenHp(ctx.token);
+		if (!tokenHp) return;
+		const lssCurrent = link.lastHpCurrent;
+		if (typeof lssCurrent !== "number") return;
+		const lssTemp = link.lastHpTemp ?? 0;
+		const ccTemp = this.readCcTemp(ctx.view, link.tokenId);
+		const targetTemp = ccTemp !== null ? ccTemp : lssTemp;
+		const targetCurrent = Math.max(0, tokenHp.current);
+		if (link.localChange) {
+			// Лист был закрыт: обновляем желаемое состояние, но команды не шлём до открытия листа.
+			const max = Math.max(0, tokenHp.max);
+			const lc = link.localChange;
+			if (lc.current !== targetCurrent || lc.max !== max || lc.temp !== targetTemp) {
+				link.localChange = { current: targetCurrent, max, temp: targetTemp, at: Date.now() };
+				void this.saveSettings();
+			}
+			return;
+		}
+		if (targetCurrent === lssCurrent && targetTemp === lssTemp) return;
+
+		let action: Record<string, unknown> | null = null;
+		let kind: "hp" | "temp" = "hp";
+		let delta: number | undefined;
+		let targetHp: number | undefined;
+		let targetTempOut: number | undefined;
+
+		if (targetCurrent < lssCurrent) {
+			const diff = lssCurrent - targetCurrent;
+			if (lssTemp > 0 && targetTemp > 0) {
+				// Сначала обнулим temp, чтобы урон в LSS пришёл в текущие HP, а не в temp.
+				action = { type: "hp.temp.set", amount: 0 };
+				kind = "temp";
+				targetTempOut = 0;
+			} else {
+				// health.damage в LSS сначала снимает temp: учитываем его в сумме,
+				// чтобы текущие HP после команды совпали с токеном.
+				const amount = diff + (lssTemp > 0 && targetTemp === 0 ? lssTemp : 0);
+				action = { type: "health.damage", amount };
+				kind = "hp";
+				delta = -amount;
+				targetHp = targetCurrent;
+			}
+		} else if (targetCurrent > lssCurrent) {
+			const amount = targetCurrent - lssCurrent;
+			action = { type: "health.heal", amount };
+			kind = "hp";
+			delta = amount;
+			targetHp = targetCurrent;
+		} else if (targetTemp !== lssTemp) {
+			action = { type: "hp.temp.set", amount: targetTemp };
+			kind = "temp";
+			targetTempOut = targetTemp;
+		}
+		if (!action) return;
+		this.sendHpCommand(characterId, link, action, kind, {
+			delta,
+			targetHp,
+			targetTemp: targetTempOut,
+			baseVersion: link.lastSnapshotVersion,
+		});
+	}
+
+	private sendHpCommand(
+		characterId: string,
+		link: HpLink,
+		action: Record<string, unknown>,
+		kind: "hp" | "temp" | "condition" | "exhaustion",
+		meta: {
+			delta?: number;
+			targetHp?: number;
+			targetTemp?: number;
+			condition?: { code: string; active: boolean };
+			exhaustion?: { level: number };
+			baseVersion?: string;
+		},
+	) {
+		const requestId = `hp-${crypto.randomUUID()}`;
+		const listText = (codes: string[] | undefined) =>
+			codes && codes.length ? [...codes].sort().join(", ") : "—";
+		const hpText = `${link.lastHpCurrent ?? "?"}/${link.lastHpMax ?? "?"}`;
+		const tempText = `temp ${link.lastHpTemp ?? 0}`;
+		let before = "—";
+		let after = "—";
+		if (action.type === "hp.temp.set") {
+			before = tempText;
+			after = `temp ${typeof meta.targetTemp === "number" ? meta.targetTemp : Number(action.amount)}`;
+		} else if (action.type === "health.damage" || action.type === "health.heal") {
+			before = `${hpText} · ${tempText}`;
+			const max = link.lastHpMax ?? "?";
+			after =
+				typeof meta.targetHp === "number"
+					? `${meta.targetHp}/${max} · ${tempText}`
+					: `${hpText} · ${tempText}`;
+		} else if (action.type === "condition.add" || action.type === "condition.remove") {
+			const codes = [...(link.lastConditions ?? [])];
+			const code = typeof action.condition === "string" ? action.condition : "";
+			before = listText(codes);
+			if (action.type === "condition.add") {
+				if (code && !codes.includes(code)) codes.push(code);
+			} else {
+				const idx = codes.indexOf(code);
+				if (idx >= 0) codes.splice(idx, 1);
+			}
+			after = listText(codes);
+		} else if (action.type === "exhaustion.set") {
+			before = `уровень ${link.lastExhaustion ?? 0}`;
+			after = `уровень ${Number(action.value ?? 0)}`;
+		}
+		link.pending = { requestId, kind, action, ...meta, before, after, sentAt: Date.now() };
+		void this.saveSettings();
+		const desc =
+			action.type === "health.damage"
+				? `health.damage ${String(action.amount)}`
+				: action.type === "health.heal"
+					? `health.heal ${String(action.amount)}`
+					: action.type === "hp.temp.set"
+						? `hp.temp.set ${String(action.amount)}`
+						: action.type === "exhaustion.set"
+							? `exhaustion.set ${String(action.value)}`
+							: action.type === "condition.add"
+								? `condition.add ${String(action.condition)}`
+								: `condition.remove ${String(action.condition)}`;
+		this.log(
+			`команда · ${kind} · ${this.getCharacterName(characterId)} [${characterId}]: ${desc} · ` +
+				`requestId: ${requestId}`,
+		);
+		void this.postPendingHpCommand(characterId);
+	}
+
+	private async postPendingHpCommand(characterId: string) {
+		const link = this.settings.hpLinks[characterId];
+		const pending = link?.pending;
+		if (!link || !pending) return;
+		const creds = this.hpCommandCreds();
+		if (!creds) {
+			this.log("hp ← Atlas: нет токена или roomId — команда не отправлена");
+			link.pending = undefined;
+			void this.saveSettings();
+			return;
+		}
+		try {
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${creds.roomId}/characters/${characterId}/commands`,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${creds.token}`,
+				},
+				body: JSON.stringify({ requestId: pending.requestId, action: pending.action }),
+			});
+			if (res.status === 429) {
+				const retryAfter = Number(res.headers?.["retry-after"] ?? res.headers?.["Retry-After"]) || 3;
+				this.log(`hp ← Atlas: лимит 429 — повтор через ${retryAfter} с`);
+				this.schedulePendingRetry(characterId, retryAfter * 1000);
+				return;
+			}
+			if (res.status >= 300) {
+				let code = "";
+				try {
+					const err = JSON.parse(res.text) as { code?: string };
+					code = err.code ?? "";
+				} catch {
+					/* ignore */
+				}
+				link.pending = undefined;
+				void this.saveSettings();
+				const streak = (this.rejectedStreak.get(characterId) ?? 0) + 1;
+				this.rejectedStreak.set(characterId, streak);
+				this.log(
+					`hp ← Atlas: команда не принята (HTTP ${res.status}${code ? `, ${code}` : ""}), подряд ${streak}`,
+				);
+				if (code === "revision_conflict") this.scheduleConflictRetry(characterId);
+				if (streak >= 3) {
+					this.rejectedStreak.delete(characterId);
+					this.disableAtlasHpSync(
+						`3 отказа подряд у «${this.getCharacterName(characterId)}» (${code || `HTTP ${res.status}`})`,
+					);
+				}
+				return;
+			}
+			let receipt: CommandReceiptLike | null = null;
+			try {
+				receipt = JSON.parse(res.text) as CommandReceiptLike;
+			} catch {
+				receipt = null;
+			}
+			if (receipt) this.handleCommandReceipt(characterId, receipt);
+		} catch (e) {
+			pending.retries = (pending.retries ?? 0) + 1;
+			this.log(`hp ← Atlas: ошибка сети — ${String(e)} (попытка ${pending.retries})`);
+			if (pending.retries > 3) {
+				link.pending = undefined;
+				void this.saveSettings();
+				return;
+			}
+			void this.saveSettings();
+			this.schedulePendingRetry(characterId, 2000);
+		}
+	}
+
+	private schedulePendingRetry(characterId: string, delay: number) {
+		const key = `retry:${characterId}`;
+		const old = this.hpTimers.get(key);
+		if (old !== undefined) window.clearTimeout(old);
+		const id = window.setTimeout(() => {
+			this.hpTimers.delete(key);
+			const link = this.settings.hpLinks[characterId];
+			if (link?.pending) void this.postPendingHpCommand(characterId);
+		}, delay);
+		this.hpTimers.set(key, id);
+	}
+
+	private schedulePendingReceiptCheck(characterId: string, delay: number) {
+		const key = `receipt:${characterId}`;
+		const old = this.hpTimers.get(key);
+		if (old !== undefined) window.clearTimeout(old);
+		const id = window.setTimeout(() => {
+			this.hpTimers.delete(key);
+			void this.checkPendingReceipt(characterId);
+		}, delay);
+		this.hpTimers.set(key, id);
+	}
+
+	/** Событие SSE command: квитанция по нашей pending-команде. */
+	private onCommandEvent(data: string) {
+		try {
+			const receipt = JSON.parse(data) as CommandReceiptLike;
+			if (!receipt.requestId) return;
+			for (const [characterId, link] of Object.entries(this.settings.hpLinks)) {
+				if (link.pending?.requestId !== receipt.requestId) continue;
+				if (receipt.characterId && receipt.characterId !== characterId) continue;
+				this.handleCommandReceipt(characterId, receipt);
+				return;
+			}
+		} catch (e) {
+			console.warn("[LSS-Atlas] command event parse error", e);
+		}
+	}
+
+	/** Запомнить желаемое состояние HP токена, когда лист LSS недоступен. */
+	private captureLocalChange(link: HpLink) {
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		const hp = ctx ? readAtlasTokenHp(ctx.token) : null;
+		if (!hp) return;
+		const ccTemp = ctx ? this.readCcTemp(ctx.view, link.tokenId) : null;
+		link.localChange = {
+			current: Math.max(0, hp.current),
+			max: Math.max(0, hp.max),
+			temp: ccTemp !== null ? ccTemp : (link.lastHpTemp ?? 0),
+			at: Date.now(),
+		};
+		void this.saveSettings();
+	}
+
+	private handleCommandReceipt(characterId: string, receipt: CommandReceiptLike) {
+		const link = this.settings.hpLinks[characterId];
+		const pending = link?.pending;
+		if (!link || !pending) return;
+		if (receipt.requestId && receipt.requestId !== pending.requestId) return;
+		const phase = receipt.phase ?? "";
+		if (phase === "queued" || phase === "claimed") return;
+		if (phase === "saved" || phase === "unchanged") {
+			const res = receipt.result;
+			if (res) {
+				if (typeof res.current === "number") link.lastHpCurrent = res.current;
+				if (typeof res.max === "number") link.lastHpMax = res.max;
+				if (typeof res.temp === "number") link.lastHpTemp = res.temp;
+			}
+			if (pending.kind === "condition") {
+				const condCode = typeof res?.condition === "string" ? res.condition : pending.condition?.code;
+				const condActive = typeof res?.active === "boolean" ? res.active : pending.condition?.active;
+				if (condCode && typeof condActive === "boolean") {
+					this.applyConditionResult(link, condCode, condActive);
+					// LSS мог не снять заблокированное состояние — приводим токен к состоянию LSS.
+					this.applyConditionsToToken(link, link.lastConditions ?? []);
+				}
+				link.localConditions = undefined;
+			}
+			if (pending.kind === "exhaustion") {
+				const level = typeof res?.level === "number" ? res.level : pending.exhaustion?.level;
+				if (typeof level === "number") {
+					link.lastExhaustion = this.clampExhaustion(level);
+					const ctx = this.findAtlasTokenContext(link.tokenId);
+					const codes =
+						link.lastConditions ??
+						(ctx ? this.atlasConditionsToLssCodes(ctx.token.conditions) : []);
+					this.applyConditionsToToken(link, codes, link.lastExhaustion);
+				}
+				link.localExhaustion = undefined;
+			}
+			if (receipt.serverVersion) link.minSnapshotVersion = receipt.serverVersion;
+			link.pending = undefined;
+			link.localChange = undefined;
+			this.rejectedStreak.delete(characterId);
+			this.conflictRetries.delete(characterId);
+			void this.saveSettings();
+			const what =
+				pending.kind === "temp"
+					? "temp HP"
+					: pending.kind === "condition"
+						? "состояние"
+						: pending.kind === "exhaustion"
+							? "истощение"
+							: "HP";
+			const resultText =
+				pending.kind === "condition"
+					? res && typeof res.condition === "string"
+						? ` → ${res.condition}: ${res.active ? "активно" : "снято"}`
+						: ""
+					: pending.kind === "exhaustion"
+						? res && typeof res.level === "number"
+							? ` → уровень ${res.level}`
+							: ""
+						: res
+							? ` → ${res.current ?? "?"}/${res.max ?? "?"}` +
+								(typeof res.temp === "number" ? ` · temp ${res.temp}` : "")
+							: "";
+			const field =
+				pending.kind === "condition"
+					? "состояния"
+					: pending.kind === "exhaustion"
+						? "истощение"
+						: pending.kind === "temp"
+							? "temp HP"
+							: "HP";
+			let before = pending.before ?? "—";
+			let after = pending.after ?? "—";
+			if (pending.kind === "hp") {
+				before = pending.before ?? "—";
+				after =
+					`${link.lastHpCurrent ?? "?"}/${link.lastHpMax ?? "?"}` +
+					` · temp ${link.lastHpTemp ?? 0}`;
+			} else if (pending.kind === "temp") {
+				before = pending.before ?? "—";
+				after = `temp ${link.lastHpTemp ?? 0}`;
+			} else if (pending.kind === "condition") {
+				before = pending.before ?? "—";
+				const codes = link.lastConditions ?? [];
+				after = codes.length ? [...codes].sort().join(", ") : "—";
+			} else if (pending.kind === "exhaustion") {
+				before = pending.before ?? "—";
+				after = `уровень ${link.lastExhaustion ?? 0}`;
+			}
+			this.logApply({
+				characterId,
+				tokenId: link.tokenId,
+				field,
+				before,
+				after,
+				source: "Atlas → LSS",
+				requestId: pending.requestId,
+			});
+			this.log(
+				`hp ← Atlas: ${this.getCharacterName(characterId)} — ${what} ${phase}${resultText}`,
+			);
+			if (phase === "saved") this.scheduleAtlasHpCheck(characterId, 250);
+			return;
+		}
+		if (phase === "unknown") {
+			this.log(`hp ← Atlas: ${this.getCharacterName(characterId)} — итог не подтверждён, проверяю квитанцию`);
+			this.schedulePendingReceiptCheck(characterId, 1000);
+			return;
+		}
+		if (phase === "rejected") {
+			const code = receipt.code ?? "unknown";
+			link.pending = undefined;
+			void this.saveSettings();
+			if (code === "unavailable") {
+				// Лист закрыт: не повторяем в цикле и не считаем это сбоем.
+				// Запоминаем желаемое состояние — сверимся, когда лист откроется.
+				if (pending.kind === "condition") {
+					const ctx = this.findAtlasTokenContext(link.tokenId);
+					link.localConditions = ctx
+						? this.atlasConditionsToLssCodes(ctx.token.conditions)
+						: (link.localConditions ?? link.lastConditions ?? []);
+					void this.saveSettings();
+				} else if (pending.kind === "exhaustion") {
+					const ctx = this.findAtlasTokenContext(link.tokenId);
+					link.localExhaustion = ctx ? this.readAtlasExhaustion(ctx.token) : (link.localExhaustion ?? link.lastExhaustion ?? 0);
+					void this.saveSettings();
+				} else {
+					this.captureLocalChange(link);
+				}
+				this.log(
+					`hp ← Atlas: ${this.getCharacterName(characterId)} — лист закрыт или недоступен, ` +
+						`изменение запомнено и будет сверено при открытии`,
+				);
+				return;
+			}
+			const streak = (this.rejectedStreak.get(characterId) ?? 0) + 1;
+			this.rejectedStreak.set(characterId, streak);
+			this.log(`hp ← Atlas: ${this.getCharacterName(characterId)} — отклонено (${code}), подряд ${streak}`);
+			if (code === "revision_conflict") this.scheduleConflictRetry(characterId);
+			if (streak >= 3) {
+				this.rejectedStreak.delete(characterId);
+				this.disableAtlasHpSync(`3 отказа подряд у «${this.getCharacterName(characterId)}» (${code})`);
+			}
+		}
+	}
+
+	private async checkPendingReceipt(characterId: string) {
+		const link = this.settings.hpLinks[characterId];
+		const pending = link?.pending;
+		if (!link || !pending) return;
+		const creds = this.hpCommandCreds();
+		if (!creds) return;
+		try {
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${creds.roomId}/characters/${characterId}/commands/${encodeURIComponent(pending.requestId)}`,
+				method: "GET",
+				headers: { Authorization: `Bearer ${creds.token}` },
+			});
+			if (res.status === 200) {
+				try {
+					const receipt = JSON.parse(res.text) as CommandReceiptLike;
+					this.handleCommandReceipt(characterId, receipt);
+				} catch {
+					/* ignore */
+				}
+				if (this.settings.hpLinks[characterId]?.pending) {
+					this.schedulePendingReceiptCheck(characterId, 2000);
+				}
+				return;
+			}
+			if (res.status === 404) {
+				pending.retries = (pending.retries ?? 0) + 1;
+				if (pending.retries <= 2) {
+					void this.saveSettings();
+					this.log(`hp ← Atlas: квитанция не найдена — повтор с тем же requestId (${pending.retries})`);
+					void this.postPendingHpCommand(characterId);
+				} else {
+					link.pending = undefined;
+					void this.saveSettings();
+					this.log("hp ← Atlas: квитанция недоступна, повтор остановлен");
+				}
+				return;
+			}
+			if (res.status === 429) {
+				const retryAfter = Number(res.headers?.["retry-after"] ?? res.headers?.["Retry-After"]) || 3;
+				this.schedulePendingReceiptCheck(characterId, retryAfter * 1000);
+				return;
+			}
+			this.schedulePendingReceiptCheck(characterId, 2000);
+		} catch {
+			this.schedulePendingReceiptCheck(characterId, 2000);
+		}
+	}
+
+	// ---- Фаза 4: сверка после переподключения, конфликты, порог отказов ----
+
+	/** Публичный запуск сверки (кнопка в настройках). */
+	reconcileHpWithLss() {
+		void this.runReconcileHp(true);
+	}
+
+	/** Применить к токенам уже прочитанные из LSS значения HP (например, после включения тумблера). */
+	applyLastLssHpToAtlas(characterId: string) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link || typeof link.lastHpCurrent !== "number" || typeof link.lastHpMax !== "number") return;
+		this.syncHpFromLss(
+			characterId,
+			{ snapshotVersion: link.lastSnapshotVersion, freshness: "current" },
+			{
+				current: link.lastHpCurrent,
+				max: link.lastHpMax,
+				temp: link.lastHpTemp ?? 0,
+			},
+			true,
+		);
+	}
+
+	private async fetchCharacterState(characterId: string): Promise<CharacterStateResponse | null> {
+		const creds = this.hpCommandCreds();
+		if (!creds) return null;
+		try {
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${creds.roomId}/characters/${characterId}`,
+				method: "GET",
+				headers: { Authorization: `Bearer ${creds.token}` },
+			});
+			if (res.status >= 300) return null;
+			return JSON.parse(res.text) as CharacterStateResponse;
+		} catch {
+			return null;
+		}
+	}
+
+	/** Сверка HP связанных персонажей с LSS после переподключения. */
+	private async runReconcileHp(manual = false) {
+		if (this.reconcileInFlight) return;
+		if (!manual && !this.settings.hpSyncAtlasToLss) return;
+		if (!this.connected) return;
+		if (!this.hpCommandCreds()) return;
+		this.reconcileInFlight = true;
+		try {
+			this.scanAtlasViews();
+			for (const [characterId, link] of Object.entries(this.settings.hpLinks)) {
+				if (!this.connected) break;
+				if (!link || link.pending) continue;
+				if (this.mismatchPending.has(characterId)) continue;
+				const st = await this.fetchCharacterState(characterId);
+				const h = st?.snapshot?.hp;
+				if (!st || st.freshness !== "current" || !h || typeof h.current !== "number" || typeof h.max !== "number") continue;
+				const freshLink = this.settings.hpLinks[characterId];
+				if (!freshLink || freshLink.pending) continue;
+				const ctx = this.findAtlasTokenContext(freshLink.tokenId);
+				if (!ctx) continue;
+				const tokHp = readAtlasTokenHp(ctx.token);
+				if (!tokHp) continue;
+				const ccTemp = this.readCcTemp(ctx.view, freshLink.tokenId);
+				const lssTemp = typeof h.temp === "number" ? h.temp : 0;
+				const atlasTemp = ccTemp !== null ? ccTemp : lssTemp;
+				const differs = tokHp.current !== h.current || tokHp.max !== h.max || atlasTemp !== lssTemp;
+				if (!differs) {
+					freshLink.lastHpCurrent = h.current;
+					freshLink.lastHpMax = h.max;
+					freshLink.lastHpTemp = lssTemp;
+					if (st.snapshotVersion) freshLink.lastSnapshotVersion = st.snapshotVersion;
+					freshLink.minSnapshotVersion = undefined;
+					if (freshLink.awaitingDecision) {
+						freshLink.awaitingDecision = false;
+						this.mismatchCounts.delete(characterId);
+					}
+					void this.saveSettings();
+					continue;
+				}
+				this.queueHpMismatch({
+					characterId,
+					name: this.getCharacterName(characterId),
+					tokenId: freshLink.tokenId,
+					lss: { current: h.current, max: h.max, temp: lssTemp },
+					atlas: { current: tokHp.current, max: tokHp.max, temp: atlasTemp },
+					snapshotVersion: st.snapshotVersion ?? undefined,
+					freshness: st.freshness,
+				});
+			}
+		} finally {
+			this.reconcileInFlight = false;
+			this.showNextMismatch();
+		}
+	}
+
+	private queueHpMismatch(item: HpMismatchItem) {
+		const link = this.settings.hpLinks[item.characterId];
+		if (!link) return;
+		if (this.mismatchPending.has(item.characterId)) return;
+		const count = (this.mismatchCounts.get(item.characterId) ?? 0) + 1;
+		this.mismatchCounts.set(item.characterId, count);
+		if (count >= 2) {
+			this.disableAtlasHpSync(
+				`повторное расхождение HP у «${item.name}» (LSS ${item.lss.current}/${item.lss.max}` +
+					`${item.lss.temp > 0 ? ` · temp ${item.lss.temp}` : ""}, Atlas ${item.atlas.current}/${item.atlas.max}` +
+					`${item.atlas.temp > 0 ? ` · temp ${item.atlas.temp}` : ""})`,
+			);
+			return;
+		}
+		link.awaitingDecision = true;
+		void this.saveSettings();
+		this.mismatchPending.add(item.characterId);
+		this.mismatchQueue.push(item);
+		this.log(
+			`hp: расхождение после переподключения — ${item.name}: ` +
+				`LSS ${item.lss.current}/${item.lss.max}${item.lss.temp > 0 ? ` · temp ${item.lss.temp}` : ""} · ` +
+				`Atlas ${item.atlas.current}/${item.atlas.max}${item.atlas.temp > 0 ? ` · temp ${item.atlas.temp}` : ""}`,
+		);
+		this.showNextMismatch();
+	}
+
+	private showNextMismatch() {
+		if (this.mismatchModalOpen) return;
+		const item = this.mismatchQueue.shift();
+		if (!item) return;
+		this.mismatchModalOpen = true;
+		new HpMismatchModal(this.app, item, (choice) => {
+			this.mismatchModalOpen = false;
+			this.resolveHpMismatch(item, choice);
+			this.showNextMismatch();
+		}).open();
+	}
+
+	private resolveHpMismatch(item: HpMismatchItem, choice: "lss" | "atlas" | "later") {
+		const link = this.settings.hpLinks[item.characterId];
+		if (!link) return;
+		this.mismatchPending.delete(item.characterId);
+		if (choice === "later") {
+			link.awaitingDecision = true;
+			void this.saveSettings();
+			this.log(`hp: ${item.name} — решение отложено, синхронизация Atlas → LSS по персонажу приостановлена`);
+			return;
+		}
+		link.awaitingDecision = false;
+		link.localChange = undefined;
+		this.mismatchCounts.delete(item.characterId);
+		if (choice === "lss") {
+			this.syncHpFromLss(
+				item.characterId,
+				{ snapshotVersion: item.snapshotVersion, freshness: item.freshness },
+				item.lss,
+				true,
+			);
+			this.log(`hp: ${item.name} — мастер принял значение LSS`);
+			return;
+		}
+		// Принять Atlas: база — текущее состояние LSS; максимум остаётся из LSS.
+		link.lastHpCurrent = item.lss.current;
+		link.lastHpMax = item.lss.max;
+		link.lastHpTemp = item.lss.temp;
+		if (item.snapshotVersion) link.lastSnapshotVersion = item.snapshotVersion;
+		link.minSnapshotVersion = undefined;
+		const ctx = this.findAtlasTokenContext(link.tokenId);
+		if (ctx && ctx.store.getState().updateToken) {
+			const tokHp = readAtlasTokenHp(ctx.token);
+			if (tokHp && tokHp.max !== item.lss.max) {
+				const patch = buildAtlasHpPatch(ctx.token, { current: tokHp.current, max: item.lss.max }, true);
+				ctx.store.getState().updateToken?.(link.tokenId, patch as unknown as Record<string, unknown>);
+			}
+		}
+		void this.saveSettings();
+		this.log(`hp: ${item.name} — мастер принял значение Atlas, отправляю дельту в LSS`);
+		this.scheduleAtlasHpCheck(item.characterId, 100);
+	}
+
+	private disableAtlasHpSync(reason: string) {
+		const was = this.settings.hpSyncAtlasToLss;
+		if (was) {
+			this.settings.hpSyncAtlasToLss = false;
+			void this.saveSettings();
+		}
+		this.log(`hp ← Atlas: синхронизация отключена — ${reason}`);
+		new Notice(
+			`Синхронизация HP из Atlas в LSS отключена: ${reason}. Включите её снова в настройках после проверки.`,
+		);
+	}
+
+	private scheduleConflictRetry(characterId: string) {
+		const n = this.conflictRetries.get(characterId) ?? 0;
+		if (n >= 1) {
+			this.conflictRetries.delete(characterId);
+			this.log(`hp ← Atlas: ${this.getCharacterName(characterId)} — повторный revision_conflict, авто-повтор остановлен`);
+			return;
+		}
+		this.conflictRetries.set(characterId, n + 1);
+		const key = `conflict:${characterId}`;
+		const old = this.hpTimers.get(key);
+		if (old !== undefined) window.clearTimeout(old);
+		const id = window.setTimeout(() => {
+			this.hpTimers.delete(key);
+			void this.retryAfterConflict(characterId);
+		}, 300);
+		this.hpTimers.set(key, id);
+	}
+
+	private async retryAfterConflict(characterId: string) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link || link.pending) return;
+		const st = await this.fetchCharacterState(characterId);
+		const h = st?.snapshot?.hp;
+		if (!st || st.freshness !== "current" || !h || typeof h.current !== "number" || typeof h.max !== "number") {
+			this.log(`hp ← Atlas: ${this.getCharacterName(characterId)} — не удалось перечитать снимок после конфликта`);
+			return;
+		}
+		link.lastHpCurrent = h.current;
+		link.lastHpMax = h.max;
+		if (typeof h.temp === "number") link.lastHpTemp = h.temp;
+		if (st.snapshotVersion) link.lastSnapshotVersion = st.snapshotVersion;
+		link.minSnapshotVersion = undefined;
+		void this.saveSettings();
+		this.log(`hp ← Atlas: ${this.getCharacterName(characterId)} — снимок перечитан, пересчитываю дельту`);
+		this.scheduleAtlasHpCheck(characterId, 100);
+	}
+
+	private disposeHpSync() {
+		for (const cleanup of [...this.slotNameGuards]) cleanup();
+		this.slotNameGuards.clear();
+		for (const unsub of this.viewSubs.values()) {
+			try {
+				unsub();
+			} catch {
+				/* ignore */
+			}
+		}
+		this.viewSubs.clear();
+		for (const id of this.hpTimers.values()) window.clearTimeout(id);
+		this.hpTimers.clear();
+	}
+
+	/** Ручная привязка персонажа к выбранному токену Atlas. */
+	linkCharacterToToken(characterId: string, token: AtlasToken): boolean {
+		if (!token.id) return false;
+		const busy = Object.entries(this.settings.hpLinks).find(([cid, l]) => l.tokenId === token.id && cid !== characterId);
+		if (busy) {
+			new Notice(`Токен уже связан с персонажем «${this.getCharacterName(busy[0])}». Сначала отвяжите его.`);
+			return false;
+		}
+		this.settings.hpLinks[characterId] = {
+			tokenId: token.id,
+			statblockPath: token.statblockPath,
+		};
+		void this.saveSettings();
+		this.hpWarned.clear();
+		this.log(
+			`hp-связь: ${this.getCharacterName(characterId)} → токен ${token.name ?? token.id} [${token.id}] — вручную`,
+		);
+		return true;
+	}
+
+	/** Развязать персонажа и токен. */
+	unlinkCharacter(characterId: string): void {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		delete this.settings.hpLinks[characterId];
+		void this.saveSettings();
+		this.hpWarned.clear();
+		this.log(`hp-связь: ${this.getCharacterName(characterId)} отвязан от токена ${link.tokenId}`);
 	}
 
 	// ---- обработка событий ----
@@ -603,8 +2781,13 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				if (c.characterId && c.name) this.roster.set(c.characterId, c.name);
 			}
 			this.log(`roster: персонажей = ${this.roster.size}`);
+			this.autoLinkAll();
+			this.checkHpLinkOrphans();
 			// Подключение активно — зелёная индикация + короткое уведомление (после подгрузки снимков)
+			const wasConnected = this.connected;
 			this.connected = true;
+			this.reconnectDelay = 3000;
+			if (!wasConnected) void this.runReconcileHp();
 			this.syncLssModeToCC();
 			this.setIndicator("ok");
 			if (this.notifyTimer !== null) window.clearTimeout(this.notifyTimer);
@@ -632,7 +2815,19 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		try {
 			const st = JSON.parse(data) as {
 				characterId?: string;
-				snapshot?: { name?: string; race?: string; class?: string };
+				serverVersion?: string;
+				snapshotVersion?: string | null;
+				freshness?: string;
+				snapshot?: {
+					name?: string;
+					race?: string;
+					class?: string;
+					hp?: { current?: number; max?: number; temp?: number };
+					exhaustion?: number;
+					statuses?: Array<{ kind?: string; id?: string; name?: string; locked?: boolean }>;
+					spellSlots?: LssSpellSlot[];
+					spellPactSlots?: LssSpellSlot[];
+				};
 			};
 			const id = st.characterId;
 			const snap = st.snapshot;
@@ -643,6 +2838,25 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				class: snap?.class,
 			});
 			this.log(`снимок: ${snap?.name ?? id} (${snap?.race ?? "?"} — ${snap?.class ?? "?"})`);
+			this.autoLinkCharacter(id, snap?.name ?? this.roster.get(id));
+			this.syncHpFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap?.hp,
+			);
+			this.syncConditionsFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap?.statuses,
+				snap?.exhaustion,
+			);
+			this.syncSpellSlotsFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap?.spellSlots,
+				snap?.spellPactSlots,
+			);
+			this.checkHpLinkOrphans();
 		} catch (e) {
 			console.warn("[LSS-Atlas] character parse error", e);
 		}
@@ -684,12 +2898,14 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			const breakdown = formatRollParts(rec?.parts, total);
 			const kind = evt.roll?.display?.kindLabel || rec?.meta?.kind || "";
 			// Критический бросок атаки: LSS помечает его в display.isCritHit.
-			// Используем этот флаг для передачи в CC; фолбэк — натуральная 20 (lssNat).
+			// Если LSS не знает про порог класса, используем ручной порог персонажа (по умолчанию 20).
 			const isAttack = /d20/i.test(notation) && !/проверк|спасброс|сброс|сложность/i.test(title + " " + kind);
-			const nat = lssNat(d20sFromParts(rec?.parts), notation, total);
+			const attackD20s = d20sFromParts(rec?.parts);
+			const nat = lssNat(attackD20s, notation, total);
+			const critThreshold = this.getCritThreshold(evt.characterId);
 			const isCrit =
 				evt.roll?.display?.isCritHit === true ||
-				(isAttack && nat === 20 && d20sFromParts(rec?.parts).some((d) => d === 20));
+				(isAttack && nat !== null && nat >= critThreshold && attackD20s.length > 0);
 			if (isAttack) this.lastAttackCrit.set(evt.characterId, isCrit);
 			this.log(`бросок: ${char} — ${title} — ${formula} = ${total}${isCrit ? " (КРИТ)" : ""}`);
 			this.post(`🎲 ${char}: ${title} — ${formula} = ${total}`);
@@ -980,14 +3196,17 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			this.seenIds.add(evt.id);
 			const char = this.roster.get(evt.characterId) ?? "??";
 			const name = evt.spell.name;
-			const isHealSpell = /лечени|исцел|heal|healing|восстанов/i.test(name);
+			const card = evt.spell.card;
+			const hasHealingEffect = !!card?.effects?.some((e) => e?.kind === "healing");
+			const isHealSpell = hasHealingEffect || /лечени|исцел|heal|healing|восстанов/i.test(name);
 			// Массовое лечение: до скольких существ оно распространяется (кликов цели).
 			const healTargets = /множественное\s*лечащее|mass\s*healing\s*word|mass\s*heal|молебен\s*лечения|prayer\s*of\s*healing|prayer\s*healing/i.test(name)
 				? 6
 				: 1;
 			let healTotal = 0;
 			let healFormula = "";
-			const parts = (evt.rolls ?? []).map((r) => {
+			const rolls = evt.rolls ?? [];
+			const parts = rolls.map((r) => {
 				const rec = r.record;
 				const formula = rec?.formula ?? "";
 				const notation = rec?.notation ?? formula;
@@ -1006,6 +3225,54 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			});
 			this.log(`заклинание: ${char} — ${name}${parts.length ? " — " + parts.join("; ") : ""}`);
 			this.post(`✨ ${char}: ${name}${parts.length ? " — " + parts.join("; ") : ""}`);
+
+			// Определяем бросок атаки и броски урона по spell.card (rollIndex), с эвристикой-фолбэком.
+			let attackIdx: number | undefined =
+				typeof card?.attack?.rollIndex === "number" ? card.attack.rollIndex : undefined;
+			if (attackIdx !== undefined && !rolls[attackIdx]) attackIdx = undefined;
+			if (attackIdx === undefined && !card?.attack && !card?.save) {
+				const idx = rolls.findIndex((r) => {
+					const rec = r.record;
+					const notation = rec?.notation ?? rec?.formula ?? "";
+					const text = `${r.display?.title ?? ""} ${r.display?.kindLabel ?? ""} ${rec?.meta?.title ?? ""} ${rec?.meta?.kind ?? ""}`;
+					return /d20/i.test(notation) && !/спасброс|saving|проверк|check/i.test(text);
+				});
+				if (idx >= 0) attackIdx = idx;
+			}
+			const damageIdx = new Set<number>();
+			if (card?.effects?.length) {
+				for (const eff of card.effects) {
+					if (eff?.kind === "damage" && typeof eff.rollIndex === "number" && rolls[eff.rollIndex]) {
+						damageIdx.add(eff.rollIndex);
+					}
+				}
+			} else if (!card && attackIdx !== undefined) {
+				rolls.forEach((r, i) => {
+					if (i === attackIdx) return;
+					const notation = r.record?.notation ?? r.record?.formula ?? "";
+					if (!/d20/i.test(notation)) damageIdx.add(i);
+				});
+			}
+			const attackRoll = attackIdx !== undefined ? rolls[attackIdx] : undefined;
+			const damageRolls = [...damageIdx].map((i) => rolls[i]).filter(Boolean);
+			const damageTotal = damageRolls.reduce(
+				(sum, r) => sum + (typeof r.record?.total === "number" ? r.record.total : 0),
+				0,
+			);
+			const damageFormula = damageRolls
+				.map((r) => r.record?.formula || r.record?.notation || "")
+				.filter(Boolean)
+				.join(" + ");
+			const attackRec = attackRoll?.record;
+			const attackNotation = attackRec?.notation ?? attackRec?.formula ?? "";
+			const attackTotal = typeof attackRec?.total === "number" ? attackRec.total : 0;
+			const attackD20s = d20sFromParts(attackRec?.parts);
+			const attackNat = lssNat(attackD20s, attackNotation, attackTotal);
+			const critThreshold = this.getCritThreshold(evt.characterId);
+			const attackCrit =
+				attackRoll?.display?.isCritHit === true ||
+				(attackNat !== null && attackNat >= critThreshold && attackD20s.length > 0);
+
 			// Лечение из заклинания: клик по токену — кому восстанавливать HP.
 			// Работает во всех режимах, включая «Только Atlas» (нужен выбор цели для CC).
 			if (isHealSpell && healTotal > 0) {
@@ -1018,11 +3285,14 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				}
 			}
 
-			// AoE-заклинание: передаём в CC для выбора области/направления на карте.
-			const aoe = spellToAoe(name);
+			// AoE-заклинание: карточка spell.card (area/save/effects), иначе старый список по имени.
+			const aoe = spellToAoeFromCard(evt.spell) ?? spellToAoe(name);
 			if (aoe) {
-				const dc = this.settings.aoeDc?.[normName(name)] ?? this.settings.aoeDcDefault;
-				const dmgTotal = (evt.rolls ?? []).reduce((s, r) => s + (r.record?.total ?? 0), 0);
+				const dc = aoe.dc ?? this.settings.aoeDc?.[normName(name)] ?? this.settings.aoeDcDefault;
+				const dmgTotal =
+					damageRolls.length > 0
+						? damageTotal
+						: rolls.reduce((s, r) => s + (r.record?.total ?? 0), 0);
 				const cc = (this.app as unknown as { plugins?: { plugins?: Record<string, unknown> } })
 					.plugins?.plugins?.["atlas-combat-companion"] as
 					| { receiveFromBridge?: (e: Record<string, unknown>) => void } | undefined;
@@ -1031,6 +3301,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					cc.receiveFromBridge({
 						attacker: char, abilityName: name, kind: "spell", aoe: true,
 						shape: aoe.shape, size: aoe.size, save: aoe.save, dc,
+						width: aoe.width,
 						damage: aoe.damage, type: aoe.type, half: aoe.half,
 						// "Оба"/"LSS": урон и спас из LSS (урон приходит числом, спас вручную в LSS).
 						// "Atlas": CC бросает урон и спас нативно сам.
@@ -1038,12 +3309,107 @@ export default class LssAtlasBridgePlugin extends Plugin {
 						bridgeSave: !isAtlasMode,
 					});
 				}
-				this.log(`AoE: ${char} — ${name} → ${aoe.shape} ${aoe.size} ft, DC ${dc}`);
+				this.log(
+					`AoE: ${char} — ${name} → ${aoe.shape} ${aoe.size} ft, спас ${aoe.save}, DC ${dc}` +
+						`${aoe.damage ? `, урон ${aoe.damage}` : ""}`,
+				);
+			}
+
+			// Обычное заклинание с атакой и/или уроном: передаём в CC пакетом «атака + урон».
+			if (!isHealSpell && !aoe) {
+				const cc = (this.app as unknown as { plugins?: { plugins?: Record<string, unknown> } })
+					.plugins?.plugins?.["atlas-combat-companion"] as
+					| { receiveFromBridge?: (e: Record<string, unknown>) => void } | undefined;
+				if (cc?.receiveFromBridge) {
+					if (attackRoll) {
+						const payload: Record<string, unknown> = {
+							attacker: char,
+							abilityName: name,
+							attackAbility: name,
+							isAttack: true,
+							total: attackTotal,
+							nat: attackNat,
+							crit: attackCrit,
+							kind: "spell",
+						};
+						if (damageRolls.length > 0) {
+							payload.damageTotal = damageTotal;
+							payload.damageFormula = damageFormula || String(damageTotal);
+						}
+						cc.receiveFromBridge(payload);
+						this.log(
+							`заклинание → CC: ${char} — ${name}: атака ${attackTotal}` +
+								`${attackCrit ? " (КРИТ)" : ""}` +
+								(damageRolls.length > 0 ? `, урон ${damageTotal}` : ""),
+						);
+					} else {
+						const isMagicMissile = /волшебн[а-я]*\s*стрел|magic\s*missile/i.test(name);
+						const dartCount = magicMissileDartCount(evt.spell);
+						const effDamageRolls = isMagicMissile && rolls.length > 0 ? rolls : damageRolls;
+						if (!card?.save && effDamageRolls.length > 0) {
+							const effDamageTotal = effDamageRolls.reduce(
+								(sum, r) => sum + (typeof r.record?.total === "number" ? r.record.total : 0),
+								0,
+							);
+							const effDamageFormula = effDamageRolls
+								.map((r) => r.record?.formula || r.record?.notation || "")
+								.filter(Boolean)
+								.join(" + ");
+							const hitDamages: number[] = [];
+							if (effDamageRolls.length > 1) {
+								for (const r of effDamageRolls) {
+									const t = Number(r.record?.total);
+									if (Number.isFinite(t) && t > 0) hitDamages.push(t);
+								}
+							} else if (isMagicMissile) {
+								const darts = magicMissileDartsFromRoll(effDamageRolls[0]);
+								if (darts && darts.length > 1) {
+									hitDamages.push(...darts);
+								} else if (dartCount && dartCount > 1) {
+									// LSS бросает только одну 1d4+M, хотя стрел несколько: первый результат берём из LSS,
+									// остальные стрелы добирасываем по правилам отдельными d4 + M.
+									const one = magicMissileSingleDart(effDamageRolls[0]);
+									if (one) {
+										hitDamages.push(one.total);
+										for (let i = 1; i < dartCount; i++) {
+											hitDamages.push(1 + Math.floor(Math.random() * 4) + one.mod);
+										}
+										this.log(
+											`Волшебная стрела: LSS дал 1d4+${one.mod}=${one.total}, ` +
+												`добрасываю остальные стрелы: ${hitDamages.slice(1).join(" + ")}`,
+										);
+									}
+								}
+							}
+							const payload: Record<string, unknown> = {
+								attacker: char,
+								abilityName: name,
+								damageTotal: effDamageTotal,
+								damageFormula: effDamageFormula || String(effDamageTotal),
+								damageOnly: true,
+								kind: "spell",
+							};
+							const multiHits = hitDamages.length > 1;
+							if (multiHits) {
+								payload.hitDamages = hitDamages;
+								payload.damageTotal = hitDamages.reduce((sum, n) => sum + n, 0);
+							}
+							cc.receiveFromBridge(payload);
+							this.log(
+								`заклинание → CC: ${char} — ${name}: урон ${String(payload.damageTotal)}` +
+									(multiHits
+										? ` (${hitDamages.length} попаданий: ${hitDamages.join(" + ")})`
+										: " (без атаки)"),
+							);
+						}
+					}
+				}
 			}
 		} catch (e) {
 			console.warn("[LSS-Atlas] spell.cast parse error", e);
 		}
 	}
+
 
 	/**
 	 * Отрисовать бросок настоящими кубиками Atlas в активной сцене.
@@ -1371,6 +3737,56 @@ function base64url(bytes: Uint8Array): string {
 	return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+class HpMismatchModal extends Modal {
+	private decided = false;
+	constructor(
+		app: App,
+		private readonly item: HpMismatchItem,
+		private readonly onChoice: (choice: "lss" | "atlas" | "later") => void,
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: "HP расходятся после переподключения" });
+		contentEl.createEl("p", { text: `Персонаж «${this.item.name}».` });
+		const l = this.item.lss;
+		const a = this.item.atlas;
+		contentEl.createEl("p", {
+			text: `LSS: ${l.current}/${l.max}${l.temp > 0 ? ` · temp ${l.temp}` : ""}`,
+		});
+		contentEl.createEl("p", {
+			text: `Atlas: ${a.current}/${a.max}${a.temp > 0 ? ` · temp ${a.temp}` : ""}`,
+		});
+		contentEl.createEl("p", { text: "Какое значение принять? Максимум HP всегда берётся из LSS." });
+		const row = contentEl.createDiv();
+		row.style.display = "flex";
+		row.style.gap = "8px";
+		row.style.marginTop = "12px";
+		const addBtn = (label: string, choice: "lss" | "atlas" | "later", cta = false) => {
+			const b = row.createEl("button", { text: label });
+			if (cta) b.addClass("mod-cta");
+			b.addEventListener("click", () => {
+				this.decided = true;
+				this.close();
+				this.onChoice(choice);
+			});
+		};
+		addBtn("Принять LSS", "lss", true);
+		addBtn("Принять Atlas", "atlas");
+		addBtn("Позже", "later");
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+		if (!this.decided) {
+			this.decided = true;
+			this.onChoice("later");
+		}
+	}
+}
+
 // ---- настройки ----
 
 class LssSettingTab extends PluginSettingTab {
@@ -1582,6 +3998,208 @@ const roomCodeSetting = new Setting(containerEl)
 						await this.plugin.saveSettings();
 					}),
 			);
+
+		// === Синхронизация HP: связи персонаж LSS ↔ токен Atlas ===
+		new Setting(containerEl)
+			.setName("Синхронизация HP: связи персонажей")
+			.setDesc("Персонаж LSS ↔ токен AtlasVTT. Автопривязка — только при однозначном совпадении имени; при сомнении свяжите вручную.")
+			.setHeading()
+			.addButton((b) => b.setButtonText("Обновить список").onClick(() => this.display()))
+			.addButton((b) =>
+				b.setButtonText("Сверить HP с LSS").onClick(() => {
+					this.plugin.reconcileHpWithLss();
+					new Notice("Сверка HP с LSS запущена — расхождения покажутся диалогом.");
+				}),
+			);
+
+		new Setting(containerEl)
+			.setName("HP LSS → Atlas")
+			.setDesc("Применять HP и временные HP из снимков LSS к связанным токенам Atlas. Снимки читаются всегда; выключение останавливает только запись в Atlas.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.hpSyncLssToAtlas)
+					.onChange(async (v) => {
+						this.plugin.settings.hpSyncLssToAtlas = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`hp → Atlas: синхронизация ${v ? "включена" : "выключена"}`);
+						if (v) {
+							for (const characterId of Object.keys(this.plugin.settings.hpLinks)) {
+								this.plugin.applyLastLssHpToAtlas(characterId);
+							}
+						}
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("HP Atlas → LSS")
+			.setDesc("Отправлять изменения HP и временных HP токенов Atlas в лист LSS командами health.damage / health.heal / hp.temp.set. При выключенном тумблере дельты не отправляются, но связь и снимки читаются.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.hpSyncAtlasToLss)
+					.onChange(async (v) => {
+						this.plugin.settings.hpSyncAtlasToLss = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`hp ← Atlas: синхронизация ${v ? "включена" : "выключена"}`);
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Синхронизировать ячейки заклинаний (LSS → Atlas Statblock)")
+			.setDesc("Записывает трату ячеек из снимка LSS в поле cast_level статблока Atlas (used). В обратную сторону Character API менять ячейки не умеет.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.syncSpellSlots)
+					.onChange(async (v) => {
+						this.plugin.settings.syncSpellSlots = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`ячейки: LSS → Atlas Statblock ${v ? "включено" : "выключено"}`);
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Синхронизировать состояния")
+			.setDesc("Состояния токенов Atlas и листа LSS (стандартные dnd5e-* сопоставляются автоматически).")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.syncConditions)
+					.onChange(async (v) => {
+						this.plugin.settings.syncConditions = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`состояния: синхронизация ${v ? "включена" : "выключена"}`);
+					}),
+			);
+
+		new Setting(containerEl)
+			.setName("Соответствие состояний")
+			.setDesc("Пары AtlasID=код LSS через запятую (например uuid=prone или uuid=exhaustion). Стандартные dnd5e-* работают без настройки.")
+			.addText((t) =>
+				t
+					.setPlaceholder("uuid=prone, dnd5e-prone=prone")
+					.setValue(
+						Object.entries(this.plugin.settings.conditionMap ?? {})
+							.map(([id, code]) => `${id}=${code}`)
+							.join(", "),
+					)
+					.onChange(async (v) => {
+						const map: Record<string, string> = {};
+						for (const part of v.split(",")) {
+							const [id, code] = part.split("=").map((x) => x.trim());
+							if (!id || !code) continue;
+							if (this.plugin.isSupportedConditionMapCode(code)) map[id] = code;
+						}
+						this.plugin.settings.conditionMap = map;
+						await this.plugin.saveSettings();
+					}),
+			);
+
+		const atlasTokens = this.plugin.getAtlasTokens();
+		const selectedTokens = this.plugin.getSelectedAtlasTokens();
+		const selectedLabel =
+			selectedTokens.length === 1
+				? `${selectedTokens[0].name ?? "?"} [${selectedTokens[0].id}]`
+				: selectedTokens.length === 0
+					? "ничего не выбрано"
+					: `выбрано объектов: ${selectedTokens.length}`;
+		const selectHint = containerEl.createEl("p");
+		selectHint.style.color = "var(--text-muted)";
+		selectHint.style.fontSize = "12px";
+		selectHint.style.margin = "0 0 8px";
+		selectHint.textContent = `Выбрано в Atlas: ${selectedLabel}. Выберите один токен на карте и нажмите «Связать с выбранным».`;
+
+		const characterIds = this.plugin.getKnownCharacterIds();
+		if (characterIds.length === 0) {
+			const empty = containerEl.createEl("p", {
+				text: "Персонажи появятся после подключения комнаты LSS (событие roster).",
+			});
+			empty.style.color = "var(--text-muted)";
+			empty.style.fontSize = "12px";
+		} else {
+			const tableWrap = containerEl.createDiv();
+			tableWrap.style.overflowX = "auto";
+			tableWrap.style.marginBottom = "10px";
+			const table = tableWrap.createEl("table");
+			table.style.width = "100%";
+			table.style.borderCollapse = "collapse";
+			table.style.fontSize = "12px";
+			const headerRow = table.createEl("thead").createEl("tr");
+			for (const text of ["Персонаж LSS", "Токен Atlas", "Статблок", "Крит", "Действия"]) {
+				const th = headerRow.createEl("th", { text });
+				th.style.textAlign = "left";
+				th.style.padding = "4px 6px";
+				th.style.borderBottom = "1px solid var(--background-modifier-border)";
+				th.style.whiteSpace = "nowrap";
+			}
+			const tbody = table.createEl("tbody");
+			for (const characterId of characterIds) {
+				const link = this.plugin.settings.hpLinks[characterId];
+				const token = link ? atlasTokens.get(link.tokenId) : undefined;
+				const name = this.plugin.getCharacterName(characterId);
+				const critThreshold = this.plugin.getCritThreshold(characterId);
+				const tr = tbody.createEl("tr");
+				const addCell = () => {
+					const td = tr.createEl("td");
+					td.style.padding = "4px 6px";
+					td.style.borderBottom = "1px solid var(--background-modifier-border)";
+					td.style.verticalAlign = "top";
+					return td;
+				};
+
+				const nameCell = addCell();
+				nameCell.createEl("div", { text: name });
+				const idEl = nameCell.createEl("div", { text: characterId });
+				idEl.style.color = "var(--text-muted)";
+				idEl.style.fontSize = "11px";
+
+				const tokenCell = addCell();
+				if (!link) {
+					tokenCell.textContent = "не связан";
+				} else if (token) {
+					tokenCell.textContent = `${token.name ?? "?"} [${link.tokenId}]`;
+				} else {
+					tokenCell.textContent = `не найден [${link.tokenId}] (сирота)`;
+					tokenCell.style.color = "var(--text-error)";
+				}
+
+				const statblockCell = addCell();
+				statblockCell.textContent = link ? (link.statblockPath ?? token?.statblockPath ?? "—") : "—";
+				statblockCell.style.wordBreak = "break-word";
+
+				const critCell = addCell();
+				const critSelect = critCell.createEl("select");
+				for (const [value, label] of [["20", "20"], ["19", "19–20"], ["18", "18–20"]] as const) {
+					const opt = critSelect.createEl("option", { text: label });
+					opt.value = value;
+				}
+				critSelect.value = String(critThreshold);
+				critSelect.addEventListener("change", () => {
+					this.plugin.setCritThreshold(characterId, Number(critSelect.value));
+					this.display();
+				});
+
+				const actionsCell = addCell();
+				const linkBtn = actionsCell.createEl("button", { text: "Связать с выбранным" });
+				linkBtn.style.marginRight = "4px";
+				linkBtn.addEventListener("click", () => {
+					const selected = this.plugin.getSelectedAtlasTokens();
+					if (selected.length !== 1) {
+						new Notice(
+							selected.length === 0
+								? "В Atlas ничего не выбрано: выберите один токен на карте."
+								: "В Atlas выбрано несколько объектов: оставьте один токен.",
+						);
+						return;
+					}
+					if (this.plugin.linkCharacterToToken(characterId, selected[0])) this.display();
+				});
+				const unlinkBtn = actionsCell.createEl("button", { text: "Отвязать" });
+				unlinkBtn.disabled = !link;
+				unlinkBtn.addEventListener("click", () => {
+					if (!link) return;
+					this.plugin.unlinkCharacter(characterId);
+					this.display();
+				});
+			}
+		}
 
 		new Setting(containerEl)
 			.setName("Журнал работы")
