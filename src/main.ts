@@ -1,4 +1,13 @@
 import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, requestUrl } from "obsidian";
+import {
+	buildSheetFieldsFromSnapshot,
+	damagePartsFromSpellCard,
+	formatLssCoins as formatCoins,
+	magicMissileDartCount,
+	planResourceChange,
+	targetCountFromCard,
+	temporaryHpFromSpellCard,
+} from "./helpers";
 
 const API_BASE = "https://api.longstoryshort.app";
 const AUTH_URL = "https://longstoryshort.app/oauth/authorize/";
@@ -59,6 +68,13 @@ interface HpLink {
 		before?: string;
 		after?: string;
 	};
+	/** Последние известные ресурсы LSS для обратной синхронизации Atlas → LSS. */
+	lastResources?: Array<{ id: string; name: string; current: number; max: number | null }>;
+	/** Индивидуальные переключатели синхронизации (undefined — наследовать глобальную настройку). */
+	syncResources?: boolean;
+	syncCoins?: boolean;
+	syncSheetData?: boolean;
+	syncPortrait?: boolean;
 }
 
 interface LSSSettings {
@@ -96,6 +112,12 @@ interface LSSSettings {
 	syncConditions: boolean;
 	// Синхронизировать трату ячеек заклинаний LSS → счётчики cast_level в статблоках Atlas.
 	syncSpellSlots: boolean;
+	// Синхронизировать КД, характеристики, спасброски и навыки из снимка LSS в статблок Atlas.
+	syncSheetData: boolean;
+	// Синхронизировать портрет персонажа из LSS в изображение токена Atlas.
+	syncPortrait: boolean;
+	// Синхронизировать пользовательские ресурсы LSS ↔ счётчики lss_resources в статблоке Atlas.
+	syncResources: boolean;
 	// Ручные соответствия: Atlas condition id → код LSS (conditionId).
 	conditionMap: Record<string, string>;
 	// Ручной порог критического попадания по characterId (20 — обычный, 19 — Чемпион и т.п.).
@@ -124,6 +146,9 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	hpSyncAtlasToLss: true,
 	syncConditions: true,
 	syncSpellSlots: true,
+	syncSheetData: false,
+	syncPortrait: false,
+	syncResources: true,
 	conditionMap: {},
 	critRanges: {},
 };
@@ -163,6 +188,7 @@ interface AtlasTokenResource {
 interface AtlasToken {
 	id?: string;
 	name?: string;
+	imagePath?: string;
 	statblockPath?: string;
 	resources?: Record<string, AtlasTokenResource | undefined>;
 	/** Legacy on-disk shape; may still appear before migration. */
@@ -216,11 +242,13 @@ interface SpellCastEvent {
 		name: string;
 		level: number;
 		castLevel?: number;
+		payment?: string;
 		card?: {
 			attack?: { type?: string; bonus?: number; rollIndex?: number };
 			effects?: Array<{ kind?: string; formula?: string; damageType?: string; rollIndex?: number }>;
 			save?: { ability?: string; dc?: number };
 			area?: { shape?: string; size?: number; unit?: string; width?: number; height?: number };
+			target?: { type?: string; count?: number };
 			description?: string;
 		};
 	};
@@ -233,6 +261,88 @@ interface LssSpellSlot {
 	level?: number;
 }
 
+interface LssAbilityInfo {
+	label?: string;
+	score?: number;
+	modifier?: number;
+}
+
+interface LssSaveInfo {
+	label?: string;
+	modifier?: number;
+}
+
+interface LssSkillInfo {
+	id?: string;
+	label?: string;
+	name?: string;
+	modifier?: number;
+	isProf?: boolean;
+}
+
+interface LssAttackInfo {
+	id?: string;
+	name?: string;
+	attackBonus?: number | string;
+	damage?: string | null;
+	damageType?: string;
+}
+
+interface LssCatalogSkill {
+	id?: string;
+	name?: string;
+}
+
+interface LssSnapshot {
+	name?: string;
+	avatar?: string;
+	race?: string;
+	class?: string;
+	level?: number;
+	experience?: number;
+	ac?: number;
+	hp?: {
+		current?: number;
+		max?: number;
+		temp?: number;
+		isDying?: boolean;
+		deathFails?: number;
+		deathSuccesses?: number;
+	};
+	attributes?: Record<string, LssAbilityInfo>;
+	saves?: Record<string, LssSaveInfo>;
+	skills?: LssSkillInfo[];
+	passives?: Record<string, { label?: string; value?: number }>;
+	initiative?: number;
+	speed?: number;
+	inspiration?: boolean;
+	exhaustion?: number;
+	statuses?: Array<{ kind?: string; id?: string; name?: string; locked?: boolean }>;
+	attacks?: LssAttackInfo[];
+		spellcasting?: { saveDC?: number; attackBonus?: number | string };
+		spellSlots?: LssSpellSlot[];
+	spellPactSlots?: LssSpellSlot[];
+	preparedSpells?: Array<{ name?: string; level?: number }>;
+	resources?: Array<{ id?: string; name?: string; current?: number; max?: number | null }>;
+	hitDice?: { die?: string; current?: number; max?: number };
+	coins?: Record<string, number>;
+	catalog?: {
+		attacks?: LssAttackInfo[];
+		skills?: LssCatalogSkill[];
+		spells?: Array<{ id?: string; name?: string; level?: number }> | null;
+	};
+}
+
+const ABILITY_KEYS = ["str", "dex", "con", "int", "wis", "cha"] as const;
+const ABILITY_LABELS: Record<string, string> = {
+	str: "Сила",
+	dex: "Ловкость",
+	con: "Телосложение",
+	int: "Интеллект",
+	wis: "Мудрость",
+	cha: "Харизма",
+};
+
 interface SpellSlotSyncJob {
 	characterId: string;
 	name: string;
@@ -242,6 +352,17 @@ interface SpellSlotSyncJob {
 	version?: string;
 	signature: string;
 	sigKey: string;
+}
+
+interface SheetDataSyncJob {
+	characterId: string;
+	name: string;
+	path: string;
+	fields: Record<string, unknown>;
+	version?: string;
+	signature: string;
+	sigKey: string;
+	fieldLabel?: string;
 }
 
 interface AoESpell { shape: string; size: number; save: number; dc?: number; damage: string; type: string; half: boolean; width?: number; }
@@ -314,7 +435,7 @@ type RollPart =
 	| { type: "number"; value: number }
 	| { type?: string; value?: number; op?: string };
 
-type SSEMessage = { event: string; data: string };
+type SSEMessage = { event: string; data: string; id?: string };
 
 /** Публичный API Atlas (tableChat), как геттер в плагине atlas-vtt */
 interface AtlasTableChat {
@@ -341,6 +462,8 @@ interface AtlasDiceTool {
 	rollDice(
 		formula: string,
 		opts?: Record<string, unknown>,
+		third?: unknown,
+		extra?: Record<string, unknown>,
 	): { total: number; formula?: string; rolls?: Array<number | { value?: number; result?: number }> } | null;
 }
 
@@ -401,10 +524,20 @@ interface CharacterStateResponse {
 	serverVersion?: string;
 	snapshotVersion?: string | null;
 	freshness?: string;
-	snapshot?: {
-		name?: string;
-		hp?: { current?: number; max?: number; temp?: number };
+	snapshot?: LssSnapshot;
+	actions?: string[];
+	actionSchema?: string;
+}
+
+interface LssRollReceipt {
+	phase?: string;
+	code?: string;
+	reason?: string;
+	roll?: {
+		record?: { formula?: string; notation?: string; total?: number };
+		display?: { title?: string; kindLabel?: string };
 	};
+	rollId?: string;
 }
 
 interface HpMismatchItem {
@@ -486,6 +619,15 @@ function normName(s: string): string {
 	return String(s ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+function fingerprintString(s: string): string {
+	let h = 2166136261;
+	for (let i = 0; i < s.length; i++) {
+		h ^= s.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return (h >>> 0).toString(36) + s.length.toString(36);
+}
+
 function formatRollParts(parts: RollPart[] | undefined, total: number): string {
 	if (!parts || parts.length === 0) return String(total);
 	const tokens: string[] = [];
@@ -540,14 +682,6 @@ function magicMissileDartsFromRoll(roll: RoomRoll): number[] | null {
 	if (faces.length !== diceCount) return null;
 	return faces.map((f) => f + 1);
 }
-/** Число стрел Magic Missile: 3 на 1 уровне + 1 за каждый уровень ячейки выше. */
-function magicMissileDartCount(spell: SpellCastEvent["spell"]): number | null {
-	if (!/волшебн[а-я]*\s*стрел|magic\s*missile/i.test(spell.name)) return null;
-	const base = typeof spell.level === "number" ? spell.level : 1;
-	const cast = typeof spell.castLevel === "number" ? spell.castLevel : base;
-	return Math.max(1, 3 + Math.max(0, cast - base));
-}
-
 /** Одиночный бросок урона одной стрелы 1d4 + M (формула и модификатор). */
 function magicMissileSingleDart(roll: RoomRoll): { total: number; mod: number } | null {
 	const rec = roll.record;
@@ -588,6 +722,7 @@ async function* readSSE(
 	url: string,
 	token: string,
 	signal: AbortSignal,
+	lastEventId?: string,
 ): AsyncGenerator<SSEMessage> {
 	const https = require("node:https") as typeof import("node:https");
 
@@ -599,6 +734,7 @@ async function* readSSE(
 					headers: {
 						Accept: "text/event-stream",
 						Authorization: `Bearer ${token}`,
+						...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
 					},
 				},
 				(r2) => resolve(r2),
@@ -615,6 +751,7 @@ async function* readSSE(
 	// Накопительный буфер и декодирование фреймов. Пытаемся прочитать очередной
 	// фрейм из res, не блокируя хост (push-итератор поверх read-событий).
 	let event = "message";
+	let lastId: string | undefined;
 	const dataChunks: string[] = [];
 	let buffer = "";
 	let queue: SSEMessage[] = [];
@@ -636,14 +773,18 @@ async function* readSSE(
 			buffer = buffer.slice(nl + 1);
 			if (line.startsWith("event:")) event = line.slice(6).trim();
 			else if (line.startsWith("data:")) dataChunks.push(line.slice(5).trim());
+			else if (line.startsWith("id:")) lastId = line.slice(3).trim();
 			else if (line === "") {
 				if (dataChunks.length) {
-					queue.push({ event, data: dataChunks.join("\n") });
+					queue.push({
+						event,
+						data: dataChunks.join("\n"),
+						...(lastId ? { id: lastId } : {}),
+					});
 					dataChunks.length = 0;
 					event = "message";
 				}
 			}
-			// доп. поле id:ignored (не нужно для дедупа — используем data.id)
 		}
 		wake();
 	});
@@ -687,10 +828,15 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	private reconnectDelay = 3000;
 	private stopped = false;
 	private seenIds = new Set<string>();
+	private lastEventIds = new Map<string, string>(); // roomId -> последний обработанный SSE id
 	private roster = new Map<string, string>(); // characterId -> name
 	private charInfo = new Map<string, { name: string; race?: string; class?: string }>(); // characterId -> сведения из снимка
+	private charStates = new Map<string, CharacterStateResponse>(); // characterId -> последний полный ответ состояния
 	statusEl: HTMLInputElement | null = null;
 	logEl: HTMLElement | null = null;
+	private statusBarEl: HTMLElement | null = null;
+	private statusText = "отключено";
+	private indicatorState: "ok" | "warn" | "err" | "idle" = "idle";
 	private logLines: { ts: number; text: string }[] = [];
 	private ribbonEl: HTMLElement | null = null;
 	private notifyTimer: number | null = null;
@@ -707,6 +853,15 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	private slotWritePending = new Map<string, SpellSlotSyncJob>();
 	private slotWriteRunning = new Set<string>();
 	private slotNameGuards = new Set<() => void>();
+	// ---- Карточка персонажа и портрет LSS → Atlas ----
+	private statblockChains = new Map<string, Promise<void>>();
+	private sheetSignatures = new Map<string, string>();
+	private sheetVersions = new Map<string, string>();
+	private sheetWarned = new Set<string>();
+	private resourceSignatures = new Map<string, string>();
+	private resourceVersions = new Map<string, string>();
+	private portraitBusy = new Set<string>();
+	private avatarWarned = new Set<string>();
 	// ---- HP Atlas → LSS ----
 	private viewSubs = new Map<AtlasViewStore, () => void>();
 	private hpTimers = new Map<string, number>();
@@ -748,9 +903,22 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		this.syncLssModeToCC();
 		this.addSettingTab(new LssSettingTab(this.app, this));
 
+		this.statusBarEl = this.addStatusBarItem();
+		this.statusBarEl.addClass("lss-atlas-status");
+		this.updateStatusBar();
 		this.ribbonEl = this.addRibbonIcon("dices", "LSS → Atlas: подключить", () =>
 			void this.connect(),
 		);
+		this.addCommand({
+			id: "check-sync",
+			name: "Проверить синхронизацию с LSS",
+			callback: () => void this.checkSynchronizationNow(),
+		});
+		this.addCommand({
+			id: "export-log",
+			name: "Экспортировать журнал моста в файл",
+			callback: () => void this.exportLogToFile(),
+		});
 		this.addCommand({
 			id: "connect",
 			name: "Подключиться к комнате LSS",
@@ -760,6 +928,11 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			id: "disconnect",
 			name: "Отключиться от комнаты LSS",
 			callback: () => void this.disconnect(),
+		});
+		this.addCommand({
+			id: "open-lss-roll-panel",
+			name: "Открыть панель бросков LSS",
+			callback: () => this.openLssRollPanelForSelected(),
 		});
 		this.addCommand({
 			id: "oauth",
@@ -774,6 +947,12 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		// Сканирование Atlas-вью: подписки на стор, новые вкладки, временные HP CC.
 		this.registerInterval(window.setInterval(() => this.scanAtlasViews(), 1500));
 		this.registerEvent(this.app.workspace.on("layout-change", () => this.scanAtlasViews()));
+		this.registerEvent(
+			this.app.metadataCache.on("changed", (file, _data, cache) => {
+				const fm = cache?.frontmatter as Record<string, unknown> | undefined;
+				if (fm && fm.lss_resources !== undefined) this.onStatblockMetadataChanged(file.path, fm);
+			}),
+		);
 		// Сбросить зависшие pending-команды старше 5 минут (например, после перезапуска).
 		let clearedStale = false;
 		for (const link of Object.values(this.settings.hpLinks)) {
@@ -791,11 +970,13 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	onunload() {
 		this.disposeHpSync();
 		this.disconnect();
+		this.statusBarEl?.remove();
+		this.statusBarEl = null;
 	}
 
 	// ---- соединение ----
 
-	async connect() {
+	async connect(reconnect = false) {
 		const token = this.settings.manualToken || this.settings.accessToken;
 		const roomId = this.settings.manualRoomId || this.settings.roomId;
 
@@ -807,12 +988,13 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			return;
 		}
 
-		this.log(`подключение к комнате ${roomId} …`);
+		this.log(`подключение к комнате ${roomId}${reconnect ? " (восстановление потока)" : ""} …`);
 		this.stopped = false;
 		this.disconnect();
 		this.controller = new AbortController();
 		this.setIndicator("warn");
-		await this.runStream(roomId, token, this.controller.signal);
+		const lastEventId = reconnect ? this.lastEventIds.get(roomId) : undefined;
+		await this.runStream(roomId, token, this.controller.signal, lastEventId);
 	}
 
 	disconnect() {
@@ -839,15 +1021,34 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	}
 
 	private setStatus(text: string) {
+		this.statusText = text;
 		if (this.statusEl) {
 			this.statusEl.value = text;
 			this.statusEl.title = text;
 		}
+		this.updateStatusBar();
 		this.log(`статус: ${text}`);
+	}
+
+	private updateStatusBar() {
+		if (!this.statusBarEl) return;
+		const dot = this.indicatorState === "ok" ? "●" : this.indicatorState === "warn" ? "◐" : this.indicatorState === "err" ? "○" : "·";
+		this.statusBarEl.setText(`${dot} LSS: ${this.statusText}`);
+		this.statusBarEl.title = `LSS → Atlas: ${this.statusText}`;
+		this.statusBarEl.style.color =
+			this.indicatorState === "ok"
+				? "var(--color-green)"
+				: this.indicatorState === "warn"
+					? "var(--color-yellow)"
+					: this.indicatorState === "err"
+						? "var(--color-red)"
+						: "var(--text-muted)";
 	}
 
 	/** Цвет лампы на иконке быстрого подключения: ok/warn/err/idle */
 	private setIndicator(state: "ok" | "warn" | "err" | "idle") {
+		this.indicatorState = state;
+		this.updateStatusBar();
 		if (!this.ribbonEl) return;
 		const colors: Record<string, string> = {
 			ok: "var(--color-green)",
@@ -863,14 +1064,20 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		this.ribbonEl.addClass("lss-ind-" + state);
 	}
 
-	private async runStream(roomId: string, token: string, signal: AbortSignal) {
+	private async runStream(
+		roomId: string,
+		token: string,
+		signal: AbortSignal,
+		lastEventId?: string,
+	) {
 		this.setStatus("Подключение…");
 		const rollExec = this.settings.rollMode === "external"
 			? this.ensureRollExecutorId()
 			: undefined;
 		try {
-			for await (const msg of readSSE(SSE_URL(roomId, rollExec), token, signal)) {
+			for await (const msg of readSSE(SSE_URL(roomId, rollExec), token, signal, lastEventId)) {
 				if (this.stopped || signal.aborted) break;
+				if (msg.id) this.lastEventIds.set(roomId, msg.id);
 				if (msg.event === "heartbeat") continue;
 				if (msg.event === "__error") throw new Error(`SSE stream: ${msg.data}`);
 				if (msg.event === "roster") {
@@ -921,7 +1128,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					const fresh = await this.refreshToken();
 					if (fresh) {
 						this.log("токен обновлён, переподключаюсь");
-						void this.connect();
+						void this.connect(true);
 						return;
 					}
 					this.log("не удалось обновить токен");
@@ -943,7 +1150,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		this.reconnectDelay = Math.min(30000, this.reconnectDelay * 1.5);
 		this.reconnectTimer = window.setTimeout(() => {
 			this.reconnectTimer = null;
-			void this.connect();
+			void this.connect(true);
 		}, this.reconnectDelay);
 	}
 
@@ -1310,6 +1517,70 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		this.log(text);
 	}
 
+	/** Сразу отметить потраченную ячейку/ячейку пакта по spell.payment, не дожидаясь снимка. */
+	private async applyCastPaymentToAtlas(characterId: string, castLevel: number, pact: boolean) {
+		if (!this.settings.syncSpellSlots) return;
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		let path = link.statblockPath;
+		if (!path) {
+			const tok = this.getAtlasTokens().get(link.tokenId);
+			if (tok?.statblockPath) {
+				path = tok.statblockPath;
+				link.statblockPath = path;
+				void this.saveSettings();
+			}
+		}
+		if (!path) return;
+		let updated = false;
+		let rowLabel = "";
+		let oldText = "";
+		let newText = "";
+		await this.queueStatblockWrite(path, async () => {
+			const file = this.app.vault.getAbstractFileByPath(path);
+			if (!(file instanceof TFile)) return;
+			const originalNames = this.captureStatblockTokenNames(path);
+			if (originalNames.size > 0) this.protectStatblockTokenNames(path, originalNames);
+			await this.app.fileManager.processFrontMatter(file, (fm) => {
+				const rows = Array.isArray(fm.cast_level) ? (fm.cast_level as unknown[]) : null;
+				if (!rows) return;
+				let row: Record<string, unknown> | undefined;
+				if (pact) {
+					row = rows.find((r) => {
+						if (!r || typeof r !== "object") return false;
+						return /пакт|pact/i.test(String((r as Record<string, unknown>).name ?? ""));
+					}) as Record<string, unknown> | undefined;
+				} else {
+					row = rows.find((r, idx) => {
+						if (!r || typeof r !== "object") return false;
+						const rec = r as Record<string, unknown>;
+						const m = /(\d+)/.exec(String(rec.name ?? ""));
+						return (m ? Number(m[1]) : idx + 1) === castLevel;
+					}) as Record<string, unknown> | undefined;
+				}
+				if (!row) return;
+				const max = typeof row.max === "number" && Number.isFinite(row.max) ? row.max : 0;
+				const used = typeof row.used === "number" && Number.isFinite(row.used) ? row.used : 0;
+				if (max <= 0 || used >= max) return;
+				row.used = used + 1;
+				updated = true;
+				rowLabel = typeof row.name === "string" && row.name.trim() ? row.name.trim() : pact ? "Пакт" : `${castLevel} круг`;
+				oldText = `${max - used}/${max}`;
+				newText = `${max - used - 1}/${max}`;
+			});
+		});
+		if (updated) {
+			this.logApply({
+				characterId,
+				tokenId: link.tokenId,
+				field: "ячейки заклинаний (каст)",
+				before: `${rowLabel}: ${oldText}`,
+				after: `${rowLabel}: ${newText}`,
+				source: "LSS · spell.cast",
+			});
+		}
+	}
+
 	/** Применить потраченные ячейки из снимка LSS к полю cast_level статблока (только LSS → Atlas). */
 	private syncSpellSlotsFromLss(
 		characterId: string,
@@ -1493,21 +1764,30 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		timers.push(window.setTimeout(cleanup, 4200));
 	}
 
+	private queueStatblockWrite(path: string, fn: () => Promise<void>): Promise<void> {
+		const prev = this.statblockChains.get(path) ?? Promise.resolve();
+		const next = prev.catch(() => {}).then(fn);
+		this.statblockChains.set(path, next.catch(() => {}));
+		return next;
+	}
+
 	private async applySpellSlotWrite(job: SpellSlotSyncJob) {
-		const file = this.app.vault.getAbstractFileByPath(job.path);
-		if (!(file instanceof TFile)) {
-			this.warnSlotOnce(`slot-missing:${job.path}`, `ячейки: статблок не найден — ${job.path}`);
-			return;
-		}
-		// AtlasVTT пересинхронизирует связанный токен при любом изменении заметки статблока
-		// и перезаписывает имя токена значением name/display-name статблока. Запоминаем текущие
-		// имена и возвращаем их после записи, чтобы cast_level не переименовывал токены.
-		const originalNames = this.captureStatblockTokenNames(job.path);
-		if (originalNames.size > 0) this.protectStatblockTokenNames(job.path, originalNames);
 		let changed = false;
+		let applied = false;
 		const changes: Array<{ label: string; before: string; after: string }> = [];
 		const warnings: string[] = [];
-		await this.app.fileManager.processFrontMatter(file, (fm) => {
+		await this.queueStatblockWrite(job.path, async () => {
+			const file = this.app.vault.getAbstractFileByPath(job.path);
+			if (!(file instanceof TFile)) {
+				this.warnSlotOnce(`slot-missing:${job.path}`, `ячейки: статблок не найден — ${job.path}`);
+				return;
+			}
+			// AtlasVTT пересинхронизирует связанный токен при любом изменении заметки статблока
+			// и перезаписывает имя токена значением name/display-name статблока. Запоминаем текущие
+			// имена и возвращаем их после записи, чтобы cast_level не переименовывал токены.
+			const originalNames = this.captureStatblockTokenNames(job.path);
+			if (originalNames.size > 0) this.protectStatblockTokenNames(job.path, originalNames);
+			await this.app.fileManager.processFrontMatter(file, (fm) => {
 			const rows = Array.isArray(fm.cast_level) ? (fm.cast_level as unknown[]) : null;
 			if (!rows) {
 				warnings.push("в статблоке нет поля cast_level");
@@ -1579,7 +1859,10 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					}
 				}
 			}
+			});
+			applied = true;
 		});
+		if (!applied) return;
 		for (const w of warnings) {
 			this.warnSlotOnce(`slot-warn:${job.characterId}:${job.path}:${w}`, `ячейки: ${job.name} — ${w}`);
 		}
@@ -1595,6 +1878,398 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				after: changes.map((c) => `${c.label}: ${c.after}`).join("; "),
 				source: job.version ? `LSS-снимок v ${job.version}` : "LSS-снимок",
 			});
+		}
+	}
+
+	// ---- Карточка персонажа и портрет LSS → Atlas ----
+
+	private warnSheetOnce(key: string, text: string) {
+		if (this.sheetWarned.has(key)) return;
+		this.sheetWarned.add(key);
+		if (this.sheetWarned.size > 200) this.sheetWarned = new Set([...this.sheetWarned].slice(-100));
+		this.log(text);
+	}
+
+	private warnAvatarOnce(key: string, text: string) {
+		if (this.avatarWarned.has(key)) return;
+		this.avatarWarned.add(key);
+		if (this.avatarWarned.size > 200) this.avatarWarned = new Set([...this.avatarWarned].slice(-100));
+		this.log(text);
+	}
+
+	private formatSheetValue(value: unknown): string {
+		if (value === undefined || value === null) return "—";
+		if (typeof value === "string") return value;
+		return JSON.stringify(value);
+	}
+
+	private buildSheetFields(snap: LssSnapshot | undefined): Record<string, unknown> {
+		return buildSheetFieldsFromSnapshot(snap as unknown as Parameters<typeof buildSheetFieldsFromSnapshot>[0]);
+	}
+
+	private syncSheetDataFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		snap: LssSnapshot | undefined,
+	) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (!this.getLinkSync(characterId, "sheet")) return;
+		if (meta.freshness && meta.freshness !== "current") return;
+		const version = meta.snapshotVersion ?? undefined;
+		if (version) {
+			const prev = this.sheetVersions.get(characterId);
+			const cur = Date.parse(version);
+			const old = prev ? Date.parse(prev) : NaN;
+			if (!Number.isNaN(cur) && !Number.isNaN(old) && cur < old) return;
+		}
+		let path = link.statblockPath;
+		if (!path) {
+			const tok = this.getAtlasTokens().get(link.tokenId);
+			if (tok?.statblockPath) {
+				path = tok.statblockPath;
+				link.statblockPath = path;
+				void this.saveSettings();
+			}
+		}
+		if (!path) return;
+		const fields = this.buildSheetFields(snap);
+		if (Object.keys(fields).length === 0) return;
+		const signature = JSON.stringify(fields);
+		const sigKey = `${characterId}:${path}`;
+		if (this.sheetSignatures.get(sigKey) === signature) {
+			if (version) this.sheetVersions.set(characterId, version);
+			return;
+		}
+		void this.applySheetDataWrite({
+			characterId,
+			name: this.getCharacterName(characterId),
+			path,
+			fields,
+			version,
+			signature,
+			sigKey,
+		});
+	}
+
+	private async applySheetDataWrite(job: SheetDataSyncJob) {
+		let applied = false;
+		const changes: Array<{ key: string; before: string; after: string }> = [];
+		try {
+			await this.queueStatblockWrite(job.path, async () => {
+				const file = this.app.vault.getAbstractFileByPath(job.path);
+				if (!(file instanceof TFile)) {
+					this.warnSheetOnce(`sheet-missing:${job.path}`, `карточка: статблок не найден — ${job.path}`);
+					return;
+				}
+				const originalNames = this.captureStatblockTokenNames(job.path);
+				if (originalNames.size > 0) this.protectStatblockTokenNames(job.path, originalNames);
+				await this.app.fileManager.processFrontMatter(file, (fm) => {
+					for (const [key, value] of Object.entries(job.fields)) {
+						const before = fm[key];
+						if (JSON.stringify(before) === JSON.stringify(value)) continue;
+						fm[key] = value;
+						changes.push({
+							key,
+							before: this.formatSheetValue(before),
+							after: this.formatSheetValue(value),
+						});
+					}
+				});
+				applied = true;
+			});
+		} catch (e) {
+			this.warnSheetOnce(
+				`sheet-write-err:${job.path}:${String(e)}`,
+				`карточка: ошибка записи ${job.path}: ${String(e)}`,
+			);
+			return;
+		}
+		if (!applied) return;
+		if (job.version) this.sheetVersions.set(job.characterId, job.version);
+		this.sheetSignatures.set(job.sigKey, job.signature);
+		if (job.sigKey.startsWith("res:")) {
+			this.resourceSignatures.set(job.sigKey, job.signature);
+			if (job.version) this.resourceVersions.set(job.characterId, job.version);
+		}
+		if (changes.length > 0) {
+			const tokenId = this.settings.hpLinks[job.characterId]?.tokenId;
+			this.logApply({
+				characterId: job.characterId,
+				tokenId,
+				field: job.fieldLabel ?? "карточка персонажа",
+				before: changes.map((c) => `${c.key}: ${c.before}`).join("; "),
+				after: changes.map((c) => `${c.key}: ${c.after}`).join("; "),
+				source: job.version ? `LSS-снимок v ${job.version}` : "LSS-снимок",
+			});
+		}
+	}
+
+	private async decodeAvatar(avatar: string): Promise<ArrayBuffer | null> {
+		const dataUrl = /^data:image\/[a-z0-9.+-]+;base64,(.+)$/is.exec(avatar);
+		let base64 = dataUrl?.[1];
+		if (!base64 && !/^https?:\/\//i.test(avatar)) {
+			const clean = avatar.replace(/\s+/g, "");
+			if (clean.length > 64 && /^[A-Za-z0-9+/]+={0,2}$/.test(clean)) base64 = clean;
+		}
+		if (base64) {
+			const buf = Buffer.from(base64.replace(/\s+/g, ""), "base64");
+			if (buf.length === 0) return null;
+			return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+		}
+		if (/^https?:\/\//i.test(avatar)) {
+			const res = await requestUrl({ url: avatar, method: "GET" });
+			if (res.status < 300 && res.arrayBuffer) return res.arrayBuffer;
+		}
+		return null;
+	}
+
+	getLinkSync(characterId: string, key: "resources" | "coins" | "sheet" | "portrait"): boolean {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return false;
+		if (key === "resources") return link.syncResources ?? this.settings.syncResources;
+		if (key === "coins") return link.syncCoins ?? this.settings.syncResources;
+		if (key === "sheet") return link.syncSheetData ?? this.settings.syncSheetData;
+		return link.syncPortrait ?? this.settings.syncPortrait;
+	}
+
+	setLinkSync(characterId: string, key: "resources" | "coins" | "sheet" | "portrait", value: boolean): void {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (key === "resources") link.syncResources = value;
+		else if (key === "coins") link.syncCoins = value;
+		else if (key === "sheet") link.syncSheetData = value;
+		else link.syncPortrait = value;
+		void this.saveSettings();
+		this.log(`синхронизация «${this.getCharacterName(characterId)}»: ${key} ${value ? "включена" : "выключена"}`);
+	}
+
+	private async syncPortraitFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		snap: LssSnapshot | undefined,
+	) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		if (!this.getLinkSync(characterId, "portrait")) return;
+		if (meta.freshness && meta.freshness !== "current") return;
+		const avatar = typeof snap?.avatar === "string" ? snap.avatar.trim() : "";
+		if (!avatar) return;
+		if (this.portraitBusy.has(characterId)) return;
+		this.portraitBusy.add(characterId);
+		try {
+			const sig = fingerprintString(avatar);
+			const path = `lss-atlas-bridge/avatars/${characterId}-${sig}.jpg`;
+			const existing = this.app.vault.getAbstractFileByPath(path);
+			if (!(existing instanceof TFile)) {
+				const data = await this.decodeAvatar(avatar);
+				if (!data) {
+					this.warnAvatarOnce(
+						`avatar-decode:${characterId}`,
+						`портрет: не удалось прочитать изображение LSS для ${this.getCharacterName(characterId)}`,
+					);
+					return;
+				}
+				const folder = "lss-atlas-bridge/avatars";
+				if (!(await this.app.vault.adapter.exists(folder))) {
+					try {
+						await this.app.vault.createFolder(folder);
+					} catch {
+						/* уже создана */
+					}
+				}
+				await this.app.vault.createBinary(path, data);
+			}
+			const ctx = this.findAtlasTokenContext(link.tokenId);
+			if (!ctx) return;
+			if (ctx.token.imagePath !== path) {
+				const state = ctx.store.getState();
+				if (typeof state.updateToken === "function") {
+					const before = ctx.token.imagePath ?? "—";
+					state.updateToken(link.tokenId, { imagePath: path });
+					this.logApply({
+						characterId,
+						tokenId: link.tokenId,
+						field: "портрет",
+						before,
+						after: path,
+						source: meta.snapshotVersion ? `LSS-снимок v ${meta.snapshotVersion}` : "LSS-снимок",
+					});
+				}
+			}
+		} catch (e) {
+			this.warnAvatarOnce(
+				`avatar-err:${characterId}:${String(e)}`,
+				`портрет: ошибка синхронизации ${this.getCharacterName(characterId)}: ${String(e)}`,
+			);
+		} finally {
+			this.portraitBusy.delete(characterId);
+		}
+	}
+
+	// ---- Пользовательские ресурсы LSS ↔ счётчики lss_resources ----
+
+	private syncResourcesFromLss(
+		characterId: string,
+		meta: { snapshotVersion?: string | null; freshness?: string },
+		snap: LssSnapshot | undefined,
+	) {
+		const link = this.settings.hpLinks[characterId];
+		if (!link) return;
+		const resourcesEnabled = this.getLinkSync(characterId, "resources");
+		const coinsEnabled = this.getLinkSync(characterId, "coins");
+		if (!resourcesEnabled && !coinsEnabled) return;
+		if (meta.freshness && meta.freshness !== "current") return;
+		const hasResources = resourcesEnabled && Array.isArray(snap?.resources);
+		const coinsText = coinsEnabled ? this.formatLssCoins(snap?.coins) : null;
+		if (!hasResources && coinsText === null) return;
+		const version = meta.snapshotVersion ?? undefined;
+		if (version) {
+			const prev = this.resourceVersions.get(characterId);
+			const cur = Date.parse(version);
+			const old = prev ? Date.parse(prev) : NaN;
+			if (!Number.isNaN(cur) && !Number.isNaN(old) && cur < old) return;
+		}
+		let path = link.statblockPath;
+		if (!path) {
+			const tok = this.getAtlasTokens().get(link.tokenId);
+			if (tok?.statblockPath) {
+				path = tok.statblockPath;
+				link.statblockPath = path;
+				void this.saveSettings();
+			}
+		}
+		if (!path) return;
+		const parsed = hasResources
+			? snap!.resources!.map((r) => {
+					if (!r || (!r.id && !r.name)) return null;
+					const rawMax = Number(r.max);
+					const max = Number.isFinite(rawMax) && rawMax > 0 ? Math.trunc(rawMax) : null;
+					const rawCur = Number(r.current);
+					const current = Number.isFinite(rawCur) ? Math.trunc(rawCur) : (max ?? 0);
+					const clamped = max !== null ? Math.max(0, Math.min(max, current)) : Math.max(0, current);
+					return { id: r.id ?? String(r.name), name: r.name ?? String(r.id), current: clamped, max };
+				}).filter((x): x is { id: string; name: string; current: number; max: number | null } => !!x)
+			: [];
+		if (hasResources && JSON.stringify(link.lastResources ?? []) !== JSON.stringify(parsed)) {
+			link.lastResources = parsed;
+			void this.saveSettings();
+		}
+		const rows = parsed
+			.filter((r) => r.max !== null && r.max > 0)
+			.map((r) => ({ name: r.name, max: r.max as number, used: (r.max as number) - r.current }));
+		const fields: Record<string, unknown> = {};
+		if (hasResources) fields.lss_resources = rows;
+		if (coinsText !== null) fields.lss_coins = coinsText;
+		if (Object.keys(fields).length === 0) return;
+		const signature = JSON.stringify(fields);
+		const sigKey = `res:${characterId}:${path}`;
+		if (this.resourceSignatures.get(sigKey) === signature) {
+			if (version) this.resourceVersions.set(characterId, version);
+			return;
+		}
+		void this.applySheetDataWrite({
+			characterId,
+			name: this.getCharacterName(characterId),
+			path,
+			fields,
+			version,
+			signature,
+			sigKey,
+			fieldLabel:
+				hasResources && coinsText !== null
+					? "ресурсы и монеты"
+					: coinsText !== null
+						? "монеты"
+						: "ресурсы",
+		});
+	}
+
+	/** Строка монет из снимка LSS: «1 зм, 25 см, 13 мм». */
+	private formatLssCoins(coins: LssSnapshot["coins"]): string | null {
+		return formatCoins(coins as Record<string, number> | undefined | null);
+	}
+
+	/** Изменение lss_resources в статблоке (клик в Atlas) → команды LSS. */
+	private onStatblockMetadataChanged(path: string, frontmatter: Record<string, unknown>) {
+		const rawRows = frontmatter?.lss_resources;
+		if (!Array.isArray(rawRows)) return;
+		for (const [characterId, link] of Object.entries(this.settings.hpLinks)) {
+			if (link.statblockPath !== path || !link.lastResources) continue;
+			if (!this.getLinkSync(characterId, "resources")) continue;
+			let changed = false;
+			for (const row of rawRows) {
+				if (!row || typeof row !== "object") continue;
+				const rec = row as Record<string, unknown>;
+				const name = typeof rec.name === "string" ? rec.name.trim() : "";
+				const max = Number(rec.max);
+				const used = Number(rec.used);
+				if (!name || !Number.isFinite(max) || max <= 0 || !Number.isFinite(used)) continue;
+				const res = link.lastResources.find((r) => r.name.trim().toLowerCase() === name.toLowerCase());
+				if (!res) continue;
+				const oldCurrent = res.current;
+				const plan = planResourceChange({ oldCurrent, oldMax: res.max, max, used });
+				if (!plan) continue;
+				res.current = plan.current;
+				res.max = plan.max;
+				changed = true;
+				if (!plan.action) continue;
+				const action =
+					plan.action === "reset"
+						? { type: "resource.current.reset", resourceId: res.id }
+						: { type: "resource.current.adjust", resourceId: res.id, delta: plan.delta };
+				void this.sendResourceCommand(characterId, link, res, action, oldCurrent, plan.current);
+			}
+			if (changed) void this.saveSettings();
+		}
+	}
+
+	private async sendResourceCommand(
+		characterId: string,
+		link: HpLink,
+		resource: { id: string; name: string; current: number; max: number | null },
+		action: Record<string, unknown>,
+		oldCurrent: number,
+		newCurrent: number,
+	) {
+		const creds = this.hpCommandCreds();
+		if (!creds) return;
+		const requestId = `res-${crypto.randomUUID()}`;
+		try {
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${creds.roomId}/characters/${characterId}/commands`,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${creds.token}`,
+				},
+				body: JSON.stringify({ requestId, action }),
+			});
+			let phase = String(res.status);
+			let code = "";
+			try {
+				const rec = JSON.parse(res.text) as { phase?: string; code?: string };
+				phase = rec.phase ?? phase;
+				code = rec.code ?? "";
+			} catch { /* ignore */ }
+			if (res.status >= 300 || phase === "rejected") {
+				this.log(
+					`ресурс ← Atlas: ${this.getCharacterName(characterId)} — ${resource.name}: отклонено` +
+						`${code ? ` (${code})` : ""} · requestId: ${requestId}`,
+				);
+				return;
+			}
+			this.logApply({
+				characterId,
+				tokenId: link.tokenId,
+				field: `ресурс ${resource.name}`,
+				before: `${oldCurrent}/${resource.max ?? "?"}`,
+				after: `${newCurrent}/${resource.max ?? "?"}`,
+				source: "Atlas → LSS",
+				requestId,
+			});
+		} catch (e) {
+			this.log(`ресурс ← Atlas: ошибка сети — ${String(e)}`);
 		}
 	}
 
@@ -2525,6 +3200,209 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		);
 	}
 
+	getCachedCharacterState(characterId: string): CharacterStateResponse | undefined {
+		return this.charStates.get(characterId);
+	}
+
+	/** Обновить снимок персонажа для панели бросков и кэша. */
+	async refreshCharacterState(characterId: string): Promise<CharacterStateResponse | null> {
+		const st = await this.fetchCharacterState(characterId);
+		if (st?.characterId) {
+			const snap = st.snapshot;
+			this.charInfo.set(st.characterId, {
+				name: snap?.name ?? this.roster.get(st.characterId) ?? "",
+				race: snap?.race,
+				class: snap?.class,
+			});
+		}
+		return st;
+	}
+
+	async exportLogToFile(): Promise<string | null> {
+		if (this.logLines.length === 0) {
+			new Notice("Журнал пуст.");
+			return null;
+		}
+		const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+		const path = `lss-atlas-bridge-log-${stamp}.txt`;
+		const content = this.logLines
+			.map((l) => `[${new Date(l.ts).toISOString()}] ${l.text}`)
+			.join("\n");
+		try {
+			await this.app.vault.create(path, content);
+			new Notice(`Журнал сохранён: ${path}`);
+			this.log(`экспорт журнала: ${path}`);
+			return path;
+		} catch (e) {
+			new Notice(`Не удалось сохранить журнал: ${String(e)}`);
+			return null;
+		}
+	}
+
+	async checkSynchronizationNow(): Promise<void> {
+		const lines: string[] = [];
+		lines.push(`Проверка синхронизации LSS → Atlas: ${new Date().toLocaleString()}`);
+		lines.push(`Соединение: ${this.connected ? "подключено" : "отключено"}${this.executorReady ? " · исполнитель готов" : ""}`);
+		const ids = Object.keys(this.settings.hpLinks);
+		if (ids.length === 0) lines.push("Связанных персонажей нет.");
+		const fetched: Array<{ id: string; st: CharacterStateResponse | null }> = [];
+		for (const id of ids) {
+			let st: CharacterStateResponse | null = null;
+			try {
+				st = await this.refreshCharacterState(id);
+			} catch {
+				st = null;
+			}
+			if (st?.snapshot) this.onCharacter(JSON.stringify(st));
+			fetched.push({ id, st });
+		}
+		if (fetched.length > 0) await new Promise((r) => window.setTimeout(r, 800));
+		for (const { id, st } of fetched) {
+			const name = this.getCharacterName(id);
+			const link = this.settings.hpLinks[id];
+			if (!link) continue;
+			lines.push("");
+			lines.push(`${name} [${id}]`);
+			const tok = this.getAtlasTokens().get(link.tokenId);
+			lines.push(
+				`  токен: ${tok ? `${tok.name ?? "?"} [${link.tokenId}]` : `не найден [${link.tokenId}]`}` +
+					`${tok?.statblockPath ? ` · ${tok.statblockPath}` : ""}`,
+			);
+			if (!st) {
+				lines.push("  снимок: не получен (нет токена/roomId или ошибка сети)");
+				continue;
+			}
+			const snap = st.snapshot;
+			lines.push(`  снимок: ${st.freshness ?? "?"}${st.snapshotVersion ? ` · v ${st.snapshotVersion}` : ""}`);
+			if (snap) {
+				const res = Array.isArray(snap.resources) ? snap.resources : [];
+				const resText = res
+					.filter((r) => r?.name)
+					.slice(0, 4)
+					.map((r) => `${r.name}: ${r.current ?? "?"}/${r.max ?? "∞"}`)
+					.join("; ");
+				lines.push(`  HP: ${snap.hp?.current ?? "—"}/${snap.hp?.max ?? "—"}${snap.hp?.temp ? ` · temp ${snap.hp.temp}` : ""}`);
+				lines.push(`  ресурсы: ${res.length}${resText ? ` (${resText})` : ""}`);
+				lines.push(`  монеты: ${this.formatLssCoins(snap.coins) ?? "нет данных"}`);
+			}
+			lines.push(
+				`  синхронизация: ресурсы=${this.getLinkSync(id, "resources") ? "вкл" : "выкл"}, ` +
+					`монеты=${this.getLinkSync(id, "coins") ? "вкл" : "выкл"}, ` +
+					`карточка=${this.getLinkSync(id, "sheet") ? "вкл" : "выкл"}, ` +
+					`портрет=${this.getLinkSync(id, "portrait") ? "вкл" : "выкл"}`,
+			);
+			const path = link.statblockPath ?? tok?.statblockPath;
+			const file = path ? this.app.vault.getAbstractFileByPath(path) : null;
+			if (!(file instanceof TFile)) {
+				lines.push(`  статблок: не найден${path ? ` (${path})` : ""}`);
+				continue;
+			}
+			const fm = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<string, unknown>;
+			const expected = ["ac", "cast_level", "lss_resources", "lss_coins"];
+			const missing = expected.filter((k) => fm[k] === undefined);
+			const present = expected
+				.filter((k) => fm[k] !== undefined)
+				.map((k) =>
+					k === "lss_resources"
+						? `lss_resources:${Array.isArray(fm[k]) ? (fm[k] as unknown[]).length : 0}`
+						: k === "lss_coins"
+							? `lss_coins:${String(fm[k])}`
+							: k,
+				);
+			lines.push(`  поля статблока: ${present.join("; ") || "—"}`);
+			if (missing.length > 0) lines.push(`  отсутствуют или не заполнены: ${missing.join(", ")}`);
+			else lines.push("  все ожидаемые поля на месте");
+			if (st.freshness && st.freshness !== "current") lines.push("  внимание: снимок не current — изменения пропущены");
+		}
+		const report = lines.join("\n");
+		this.log("проверка синхронизации завершена");
+		new SyncReportModal(this.app, report).open();
+	}
+
+	openLssRollPanel(characterId?: string) {
+		new LssRollModal(this.app, this, characterId).open();
+	}
+
+	openLssRollPanelForSelected() {
+		const selected = this.getSelectedAtlasTokens();
+		let characterId: string | undefined;
+		if (selected.length === 1) {
+			const hit = Object.entries(this.settings.hpLinks).find(([, link]) => link.tokenId === selected[0].id);
+			characterId = hit?.[0];
+		}
+		this.openLssRollPanel(characterId);
+	}
+
+	/** Отправить команду броска в лист LSS (weapon/ability/skill/initiative/dice). */
+	async sendLssCommand(
+		characterId: string,
+		action: Record<string, unknown>,
+		label: string,
+	): Promise<boolean> {
+		const creds = this.hpCommandCreds();
+		if (!creds) {
+			new Notice("LSS: нет токена или roomId для отправки команды.");
+			return false;
+		}
+		const type = String(action.type ?? "");
+		const cached = this.charStates.get(characterId);
+		if (Array.isArray(cached?.actions) && !cached.actions.includes(type)) {
+			const msg =
+				`бросок LSS: действие «${type}» недоступно для ${this.getCharacterName(characterId)} ` +
+				"(лист только для чтения или действие не поддерживается)";
+			this.log(msg);
+			new Notice(msg);
+			return false;
+		}
+		const requestId = `roll-${crypto.randomUUID()}`;
+		try {
+			const res = await requestUrl({
+				url: `${API_BASE}/character-api/v1/rooms/${creds.roomId}/characters/${characterId}/commands`,
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${creds.token}`,
+				},
+				body: JSON.stringify({ requestId, action }),
+			});
+			let receipt: LssRollReceipt | null = null;
+			try {
+				receipt = JSON.parse(res.text) as LssRollReceipt;
+			} catch {
+				receipt = null;
+			}
+			if (res.status >= 300) {
+				const msg = `бросок LSS: ${label} — HTTP ${res.status}${receipt?.code ? ` (${receipt.code})` : ""}`;
+				this.log(msg);
+				new Notice(msg);
+				return false;
+			}
+			const phase = receipt?.phase ?? "?";
+			if (phase === "rejected") {
+				const code = receipt?.code ?? receipt?.reason ?? "rejected";
+				const msg = `бросок LSS: ${label} — отклонено (${code})`;
+				this.log(`${msg} · requestId: ${requestId}`);
+				new Notice(msg);
+				return false;
+			}
+			const rec = receipt?.roll?.record;
+			const detail =
+				rec && typeof rec.total === "number"
+					? `: ${rec.formula ?? rec.notation ?? ""} = ${rec.total}`
+					: "";
+			this.log(
+				`бросок LSS: ${this.getCharacterName(characterId)} [${characterId}] — ${label} — ` +
+					`${phase}${detail} · requestId: ${requestId}`,
+			);
+			return true;
+		} catch (e) {
+			const msg = `бросок LSS: ${label} — ошибка сети: ${String(e)}`;
+			this.log(msg);
+			new Notice(msg);
+			return false;
+		}
+	}
+
 	private async fetchCharacterState(characterId: string): Promise<CharacterStateResponse | null> {
 		const creds = this.hpCommandCreds();
 		if (!creds) return null;
@@ -2535,7 +3413,9 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				headers: { Authorization: `Bearer ${creds.token}` },
 			});
 			if (res.status >= 300) return null;
-			return JSON.parse(res.text) as CharacterStateResponse;
+			const st = JSON.parse(res.text) as CharacterStateResponse;
+			if (st.characterId) this.charStates.set(st.characterId, st);
+			return st;
 		} catch {
 			return null;
 		}
@@ -2810,28 +3690,14 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		}
 	}
 
-	/** Обработка события character — полный снимок персонажа (раса/класс). */
+	/** Обработка события character — полный снимок персонажа (раса/класс, карточка, портрет). */
 	private onCharacter(data: string) {
 		try {
-			const st = JSON.parse(data) as {
-				characterId?: string;
-				serverVersion?: string;
-				snapshotVersion?: string | null;
-				freshness?: string;
-				snapshot?: {
-					name?: string;
-					race?: string;
-					class?: string;
-					hp?: { current?: number; max?: number; temp?: number };
-					exhaustion?: number;
-					statuses?: Array<{ kind?: string; id?: string; name?: string; locked?: boolean }>;
-					spellSlots?: LssSpellSlot[];
-					spellPactSlots?: LssSpellSlot[];
-				};
-			};
+			const st = JSON.parse(data) as CharacterStateResponse;
 			const id = st.characterId;
 			const snap = st.snapshot;
 			if (!id) return;
+			this.charStates.set(id, st);
 			this.charInfo.set(id, {
 				name: snap?.name ?? this.roster.get(id) ?? "",
 				race: snap?.race,
@@ -2855,6 +3721,21 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
 				snap?.spellSlots,
 				snap?.spellPactSlots,
+			);
+			this.syncSheetDataFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap,
+			);
+			void this.syncPortraitFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap,
+			);
+			this.syncResourcesFromLss(
+				id,
+				{ snapshotVersion: st.snapshotVersion, freshness: st.freshness },
+				snap,
 			);
 			this.checkHpLinkOrphans();
 		} catch (e) {
@@ -3006,6 +3887,11 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				intent?: "normal" | "advantage" | "disadvantage";
 			};
 			if (!req.requestId || !req.characterId || !req.formula) return;
+			const expiresMs = Date.parse(req.expiresAt);
+			if (Number.isFinite(expiresMs) && Date.now() > expiresMs) {
+				this.log(`Внешний бросок: запрос ${req.requestId} истёк (${req.expiresAt}), пропуск`);
+				return;
+			}
 			// Дедупликация: при повторной доставке того же requestId возвращаем тот же результат, не бросаем заново.
 			const cached = this.rollResults.get(req.requestId);
 			if (cached) {
@@ -3020,13 +3906,22 @@ export default class LssAtlasBridgePlugin extends Plugin {
 				return;
 			}
 			const label = req.title ? `${char} ${req.title}`.trim() : char;
+			const intent =
+				req.intent === "advantage" || req.intent === "disadvantage" ? req.intent : undefined;
+			const formulaHasAdv = /(?:^|[^a-z])(?:kh|kl)\d+/i.test(req.formula);
+			const diceExtra = intent && !formulaHasAdv ? { advantage: intent } : undefined;
 			try {
-				const r = dice.rollDice(req.formula, {
-					type: "statblock",
-					acc: true,
-					tokenName: char,
-					abilityName: label,
-				});
+				const r = dice.rollDice(
+					req.formula,
+					{
+						type: "statblock",
+						acc: true,
+						tokenName: char,
+						abilityName: label,
+					},
+					undefined,
+					diceExtra,
+				);
 				if (!r || typeof r.total !== "number") {
 					this.log(`Внешний бросок: Atlas не вернул результат (${req.formula})`);
 					return;
@@ -3206,6 +4101,30 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			let healTotal = 0;
 			let healFormula = "";
 			const rolls = evt.rolls ?? [];
+			const targetCount = targetCountFromCard(card);
+			const payment = typeof evt.spell.payment === "string" ? evt.spell.payment : "";
+			if (payment) this.log(`заклинание: ${name} — оплата: ${payment}`);
+			if (
+				(payment === "spells" || payment === "spellsPact") &&
+				typeof evt.spell.castLevel === "number"
+			) {
+				void this.applyCastPaymentToAtlas(
+					evt.characterId,
+					evt.spell.castLevel,
+					payment === "spellsPact",
+				);
+			} else if (payment === "charge") {
+				this.log(`заклинание: ${name} — оплата зарядами, обновляю снимок ресурсов`);
+				window.setTimeout(() => {
+					void this.refreshCharacterState(evt.characterId).then((st) => {
+						if (st) this.onCharacter(JSON.stringify(st));
+					});
+				}, 700);
+			} else if (payment === "ritual") {
+				this.log(`заклинание: ${name} — ритуал, ячейка не тратится`);
+			}
+			const damageParts = damagePartsFromSpellCard(card, rolls);
+			const { total: tempHpTotal, formula: tempHpFormula } = temporaryHpFromSpellCard(card, rolls);
 			const parts = rolls.map((r) => {
 				const rec = r.record;
 				const formula = rec?.formula ?? "";
@@ -3225,6 +4144,20 @@ export default class LssAtlasBridgePlugin extends Plugin {
 			});
 			this.log(`заклинание: ${char} — ${name}${parts.length ? " — " + parts.join("; ") : ""}`);
 			this.post(`✨ ${char}: ${name}${parts.length ? " — " + parts.join("; ") : ""}`);
+			if (tempHpTotal > 0) {
+				const ccTemp = (this.app as unknown as { plugins?: { plugins?: Record<string, unknown> } })
+					.plugins?.plugins?.["atlas-combat-companion"] as
+					| { receiveFromBridge?: (e: Record<string, unknown>) => void }
+					| undefined;
+				ccTemp?.receiveFromBridge?.({
+					attacker: char,
+					abilityName: name,
+					tempHpTotal,
+					tempHpFormula: tempHpFormula || String(tempHpTotal),
+					kind: "spell",
+				});
+				this.log(`заклинание → CC: ${char} — ${name}: временные HP ${tempHpTotal}`);
+			}
 
 			// Определяем бросок атаки и броски урона по spell.card (rollIndex), с эвристикой-фолбэком.
 			let attackIdx: number | undefined =
@@ -3281,7 +4214,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 					| { receiveFromBridge?: (evt: Record<string, unknown>) => void }
 					| undefined;
 				if (cc?.receiveFromBridge) {
-					cc.receiveFromBridge({ attacker: char, abilityName: name, healTotal, healFormula, healOnly: true, kind: "spell", targets: healTargets });
+					cc.receiveFromBridge({ attacker: char, abilityName: name, healTotal, healFormula, healOnly: true, kind: "spell", targets: Math.max(healTargets, targetCount) });
 				}
 			}
 
@@ -3307,6 +4240,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 						// "Atlas": CC бросает урон и спас нативно сам.
 						bridgeDmg: isAtlasMode ? undefined : (dmgTotal || undefined),
 						bridgeSave: !isAtlasMode,
+						damageParts,
 					});
 				}
 				this.log(
@@ -3336,6 +4270,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 							payload.damageTotal = damageTotal;
 							payload.damageFormula = damageFormula || String(damageTotal);
 						}
+						if (damageParts.length > 0) payload.damageParts = damageParts;
 						cc.receiveFromBridge(payload);
 						this.log(
 							`заклинание → CC: ${char} — ${name}: атака ${attackTotal}` +
@@ -3389,6 +4324,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 								damageOnly: true,
 								kind: "spell",
 							};
+							if (damageParts.length > 0) payload.damageParts = damageParts;
 							const multiHits = hitDamages.length > 1;
 							if (multiHits) {
 								payload.hitDamages = hitDamages;
@@ -3737,6 +4673,355 @@ function base64url(bytes: Uint8Array): string {
 	return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+class LssRollModal extends Modal {
+	private characterId: string;
+	private intent: "" | "advantage" | "disadvantage" = "";
+	private checkAbility = "str";
+	private saveAbility = "str";
+	private skillId = "";
+	private weaponId = "";
+	private formula = "";
+	private refreshing = false;
+
+	constructor(
+		app: App,
+		private plugin: LssAtlasBridgePlugin,
+		characterId?: string,
+	) {
+		super(app);
+		const ids = plugin.getKnownCharacterIds();
+		this.characterId = characterId && ids.includes(characterId) ? characterId : ids[0] ?? "";
+	}
+
+	onOpen() {
+		this.render();
+		void this.refresh();
+	}
+
+	private async refresh() {
+		if (!this.characterId || this.refreshing) return;
+		this.refreshing = true;
+		try {
+			await this.plugin.refreshCharacterState(this.characterId);
+			if (this.modalEl?.isConnected) this.render();
+		} finally {
+			this.refreshing = false;
+		}
+	}
+
+	private skillOptions(snap: LssSnapshot | undefined): Array<{ id: string; label: string }> {
+		const map = new Map<string, string>();
+		for (const s of snap?.catalog?.skills ?? []) {
+			if (s.id) map.set(s.id, s.name ?? s.id);
+		}
+		for (const s of snap?.skills ?? []) {
+			if (s.id && !map.has(s.id)) map.set(s.id, s.label ?? s.name ?? s.id);
+		}
+		return [...map.entries()].map(([id, label]) => ({ id, label }));
+	}
+
+	private weaponOptions(snap: LssSnapshot | undefined): Array<{ id: string; label: string }> {
+		const map = new Map<string, string>();
+		const add = (a: LssAttackInfo) => {
+			if (!a.id) return;
+			const bonus = a.attackBonus != null ? ` (${a.attackBonus})` : "";
+			map.set(a.id, `${a.name ?? a.id}${bonus}`);
+		};
+		for (const a of snap?.catalog?.attacks ?? []) add(a);
+		for (const a of snap?.attacks ?? []) {
+			if (a.id && !map.has(a.id)) add(a);
+		}
+		return [...map.entries()].map(([id, label]) => ({ id, label }));
+	}
+
+	private send(action: Record<string, unknown>, label: string) {
+		if (!this.characterId) return;
+		void this.plugin.sendLssCommand(this.characterId, action, label);
+	}
+
+	render() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.createEl("h2", { text: "Броски LSS из Atlas" });
+		const ids = this.plugin.getKnownCharacterIds();
+		if (ids.length === 0) {
+			contentEl.createEl("p", {
+				text: "Подключитесь к комнате LSS и дождитесь состава персонажей (roster).",
+			});
+			return;
+		}
+		if (!ids.includes(this.characterId)) this.characterId = ids[0];
+		const state = this.plugin.getCachedCharacterState(this.characterId);
+		const snap = state?.snapshot;
+		const noActions = Array.isArray(state?.actions) && state.actions.length === 0;
+
+		new Setting(contentEl)
+			.setName("Персонаж LSS")
+			.setDesc(
+				state
+					? `Класс: ${snap?.class ?? "?"}, уровень: ${snap?.level ?? "?"}. ` +
+							(noActions ? "Лист не принимает команды (actions пуст)." : "Можно отправлять броски.")
+					: "Снимок ещё не получен — нажмите «Обновить».",
+			)
+			.addDropdown((d) => {
+				for (const id of ids) d.addOption(id, `${this.plugin.getCharacterName(id)} [${id}]`);
+				d.setValue(this.characterId);
+				d.onChange((v) => {
+					this.characterId = v;
+					this.skillId = "";
+					this.weaponId = "";
+					void this.refresh();
+				});
+			})
+			.addButton((b) => b.setButtonText("Обновить").onClick(() => void this.refresh()));
+
+		const abilityOptions = ABILITY_KEYS.map((key) => ({
+			value: key,
+			label: snap?.attributes?.[key]?.label ?? ABILITY_LABELS[key] ?? key,
+		}));
+		const skills = this.skillOptions(snap);
+		const weapons = this.weaponOptions(snap);
+		if (!skills.some((s) => s.id === this.skillId)) this.skillId = skills[0]?.id ?? "";
+		if (!weapons.some((w) => w.id === this.weaponId)) this.weaponId = weapons[0]?.id ?? "";
+
+		new Setting(contentEl)
+			.setName("Режим броска")
+			.setDesc("Преимущество/помеха учитывается командами проверок, спасбросков, навыков, инициативы и атаки.")
+			.addDropdown((d) =>
+				d
+					.addOptions({
+						"": "Как в листе",
+						advantage: "Преимущество",
+						disadvantage: "Помеха",
+					})
+					.setValue(this.intent)
+					.onChange((v) => {
+						this.intent = v as "" | "advantage" | "disadvantage";
+					}),
+			);
+
+		contentEl.createEl("h3", { text: "Проверки, спасброски и инициатива" });
+		new Setting(contentEl)
+			.setName("Проверка характеристики")
+			.addDropdown((d) => {
+				for (const o of abilityOptions) d.addOption(o.value, o.label);
+				d.setValue(this.checkAbility);
+				d.onChange((v) => {
+					this.checkAbility = v;
+				});
+			})
+			.addButton((b) =>
+				b.setButtonText("Бросить").onClick(() => {
+					const label = abilityOptions.find((o) => o.value === this.checkAbility)?.label ?? this.checkAbility;
+					this.send(
+						{
+							type: "ability.check.roll",
+							ability: this.checkAbility,
+							...(this.intent ? { intent: this.intent } : {}),
+						},
+						`проверка ${label}`,
+					);
+				}),
+			);
+
+		new Setting(contentEl)
+			.setName("Спасбросок")
+			.addDropdown((d) => {
+				for (const o of abilityOptions) d.addOption(o.value, o.label);
+				d.setValue(this.saveAbility);
+				d.onChange((v) => {
+					this.saveAbility = v;
+				});
+			})
+			.addButton((b) =>
+				b.setButtonText("Бросить").onClick(() => {
+					const label = abilityOptions.find((o) => o.value === this.saveAbility)?.label ?? this.saveAbility;
+					this.send(
+						{
+							type: "ability.save.roll",
+							ability: this.saveAbility,
+							...(this.intent ? { intent: this.intent } : {}),
+						},
+						`спасбросок ${label}`,
+					);
+				}),
+			);
+
+		new Setting(contentEl)
+			.setName("Инициатива")
+			.setDesc("Бросок инициативы по данным листа LSS.")
+			.addButton((b) =>
+				b.setButtonText("Бросить инициативу").onClick(() =>
+					this.send(
+						{
+							type: "initiative.roll",
+							...(this.intent ? { intent: this.intent } : {}),
+						},
+						"инициатива",
+					),
+				),
+			);
+
+		new Setting(contentEl)
+			.setName("Проверка навыка")
+			.setDesc(skills.length === 0 ? "В снимке нет списка навыков — обновите снимок." : "Навык из снимка персонажа.")
+			.addDropdown((d) => {
+				for (const s of skills) d.addOption(s.id, s.label);
+				if (skills.length === 0) d.addOption("", "—");
+				d.setValue(this.skillId);
+				d.onChange((v) => {
+					this.skillId = v;
+				});
+			})
+			.addButton((b) => {
+				b.setButtonText("Бросить");
+				if (!skills.length) b.setDisabled(true);
+				b.onClick(() => {
+					const label = skills.find((s) => s.id === this.skillId)?.label ?? this.skillId;
+					this.send(
+						{
+							type: "skill.check.roll",
+							skillId: this.skillId,
+							...(this.intent ? { intent: this.intent } : {}),
+						},
+						`навык ${label}`,
+					);
+				});
+			});
+
+		contentEl.createEl("h3", { text: "Оружие" });
+		new Setting(contentEl)
+			.setName("Оружие из листа")
+			.setDesc(weapons.length === 0 ? "В снимке нет оружия — обновите снимок." : "Атака и урон оружием по правилам LSS.")
+			.addDropdown((d) => {
+				for (const w of weapons) d.addOption(w.id, w.label);
+				if (weapons.length === 0) d.addOption("", "—");
+				d.setValue(this.weaponId);
+				d.onChange((v) => {
+					this.weaponId = v;
+				});
+			});
+		new Setting(contentEl)
+			.setName("Броски оружием")
+			.addButton((b) => {
+				b.setButtonText("Атака");
+				if (!weapons.length) b.setDisabled(true);
+				b.onClick(() => {
+					const label = weapons.find((w) => w.id === this.weaponId)?.label ?? this.weaponId;
+					this.send(
+						{
+							type: "weapon.attack.roll",
+							weaponId: this.weaponId,
+							...(this.intent ? { intent: this.intent } : {}),
+						},
+						`атака ${label}`,
+					);
+				});
+			})
+			.addButton((b) => {
+				b.setButtonText("Урон");
+				if (!weapons.length) b.setDisabled(true);
+				b.onClick(() => {
+					const label = weapons.find((w) => w.id === this.weaponId)?.label ?? this.weaponId;
+					this.send(
+						{ type: "weapon.damage.roll", weaponId: this.weaponId, critical: false },
+						`урон ${label}`,
+					);
+				});
+			})
+			.addButton((b) => {
+				b.setButtonText("Крит. урон");
+				if (!weapons.length) b.setDisabled(true);
+				b.onClick(() => {
+					const label = weapons.find((w) => w.id === this.weaponId)?.label ?? this.weaponId;
+					this.send(
+						{ type: "weapon.damage.roll", weaponId: this.weaponId, critical: true },
+						`критический урон ${label}`,
+					);
+				});
+			});
+
+		contentEl.createEl("h3", { text: "Дайсница LSS" });
+		new Setting(contentEl)
+			.setName("Формула")
+			.setDesc("Например: 2d6+3, 1d20+5 или 4d6kh3.")
+			.addText((t) =>
+				t
+					.setPlaceholder("2d6+3")
+					.setValue(this.formula)
+					.onChange((v) => {
+						this.formula = v;
+					}),
+			);
+		new Setting(contentEl)
+			.setName("Команды дайсницы")
+			.addButton((b) =>
+				b.setButtonText("Бросить").onClick(() => {
+					const formula = this.formula.trim();
+					if (!formula) {
+						new Notice("Введите формулу броска.");
+						return;
+					}
+					this.send({ type: "dice.roll", formula }, `формула ${formula}`);
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("Подставить в дайсницу").onClick(() => {
+					const formula = this.formula.trim();
+					if (!formula) {
+						new Notice("Введите формулу броска.");
+						return;
+					}
+					this.send({ type: "dice.formula.set", formula }, `формула в дайсницу ${formula}`);
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("Очистить дайсницу").onClick(() =>
+					this.send({ type: "dice.formula.clear" }, "очистка дайсницы LSS"),
+				),
+			);
+	}
+
+	onClose() {
+		this.contentEl.empty();
+	}
+}
+
+class SyncReportModal extends Modal {
+	constructor(
+		app: App,
+		private readonly report: string,
+	) {
+		super(app);
+	}
+
+	onOpen(): void {
+		const { contentEl } = this;
+		contentEl.createEl("h2", { text: "Проверка синхронизации" });
+		const pre = contentEl.createEl("pre", { text: this.report });
+		pre.style.whiteSpace = "pre-wrap";
+		pre.style.maxHeight = "50vh";
+		pre.style.overflowY = "auto";
+		pre.style.fontSize = "12px";
+		pre.style.userSelect = "text";
+		const row = contentEl.createDiv();
+		row.style.display = "flex";
+		row.style.gap = "8px";
+		row.style.marginTop = "12px";
+		const copy = row.createEl("button", { text: "Скопировать отчёт" });
+		copy.addEventListener("click", () => {
+			void navigator.clipboard.writeText(this.report);
+			new Notice("Отчёт скопирован.");
+		});
+		const close = row.createEl("button", { text: "Закрыть" });
+		close.addEventListener("click", () => this.close());
+	}
+
+	onClose(): void {
+		this.contentEl.empty();
+	}
+}
+
 class HpMismatchModal extends Modal {
 	private decided = false;
 	constructor(
@@ -4000,17 +5285,33 @@ const roomCodeSetting = new Setting(containerEl)
 			);
 
 		// === Синхронизация HP: связи персонаж LSS ↔ токен Atlas ===
-		new Setting(containerEl)
+		const linksHeading = new Setting(containerEl)
 			.setName("Синхронизация HP: связи персонажей")
 			.setDesc("Персонаж LSS ↔ токен AtlasVTT. Автопривязка — только при однозначном совпадении имени; при сомнении свяжите вручную.")
 			.setHeading()
 			.addButton((b) => b.setButtonText("Обновить список").onClick(() => this.display()))
 			.addButton((b) =>
+				b.setButtonText("Броски в LSS").onClick(() => this.plugin.openLssRollPanel()),
+			)
+			.addButton((b) =>
 				b.setButtonText("Сверить HP с LSS").onClick(() => {
 					this.plugin.reconcileHpWithLss();
 					new Notice("Сверка HP с LSS запущена — расхождения покажутся диалогом.");
 				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("Проверить синхронизацию").onClick(() => {
+					void this.plugin.checkSynchronizationNow();
+				}),
 			);
+		linksHeading.controlEl.style.display = "flex";
+		linksHeading.controlEl.style.flexDirection = "column";
+		linksHeading.controlEl.style.alignItems = "stretch";
+		linksHeading.controlEl.style.gap = "6px";
+		for (const btn of Array.from(linksHeading.controlEl.querySelectorAll("button"))) {
+			btn.style.width = "100%";
+			btn.style.marginLeft = "0";
+		}
 
 		new Setting(containerEl)
 			.setName("HP LSS → Atlas")
@@ -4043,7 +5344,13 @@ const roomCodeSetting = new Setting(containerEl)
 					}),
 			);
 
-		new Setting(containerEl)
+		const extraSync = containerEl.createEl("details");
+		extraSync.createEl("summary", { text: "Дополнительные синхронизации" });
+		extraSync.style.margin = "6px 0 12px";
+		const extraSyncEl = extraSync.createDiv();
+		extraSyncEl.style.marginTop = "6px";
+
+		new Setting(extraSyncEl)
 			.setName("Синхронизировать ячейки заклинаний (LSS → Atlas Statblock)")
 			.setDesc("Записывает трату ячеек из снимка LSS в поле cast_level статблока Atlas (used). В обратную сторону Character API менять ячейки не умеет.")
 			.addToggle((t) =>
@@ -4056,7 +5363,46 @@ const roomCodeSetting = new Setting(containerEl)
 					}),
 			);
 
-		new Setting(containerEl)
+		new Setting(extraSyncEl)
+			.setName("Синхронизировать карточку персонажа (LSS → Atlas)")
+			.setDesc("Записывает в статблок Atlas КД (ac), характеристики (stats), спасброски (save) и навыки (skillsaves) из снимка LSS.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.syncSheetData)
+					.onChange(async (v) => {
+						this.plugin.settings.syncSheetData = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`карточка: LSS → Atlas ${v ? "включена" : "выключена"}`);
+					}),
+			);
+
+		new Setting(extraSyncEl)
+			.setName("Синхронизировать портрет из LSS")
+			.setDesc("Сохраняет аватар из снимка LSS в хранилище и устанавливает его изображением связанного токена Atlas.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.syncPortrait)
+					.onChange(async (v) => {
+						this.plugin.settings.syncPortrait = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`портрет: LSS → Atlas ${v ? "включён" : "выключен"}`);
+					}),
+			);
+
+		new Setting(extraSyncEl)
+			.setName("Синхронизировать ресурсы и монеты (LSS ↔ Atlas)")
+			.setDesc("Переносит пользовательские ресурсы LSS в счётчики lss_resources статблока Atlas (с обратной синхронизацией) и монеты из LSS в поле lss_coins.")
+			.addToggle((t) =>
+				t
+					.setValue(this.plugin.settings.syncResources)
+					.onChange(async (v) => {
+						this.plugin.settings.syncResources = v;
+						await this.plugin.saveSettings();
+						this.plugin.log(`ресурсы и монеты: синхронизация ${v ? "включена" : "выключена"}`);
+					}),
+			);
+
+		new Setting(extraSyncEl)
 			.setName("Синхронизировать состояния")
 			.setDesc("Состояния токенов Atlas и листа LSS (стандартные dnd5e-* сопоставляются автоматически).")
 			.addToggle((t) =>
@@ -4069,7 +5415,7 @@ const roomCodeSetting = new Setting(containerEl)
 					}),
 			);
 
-		new Setting(containerEl)
+		new Setting(extraSyncEl)
 			.setName("Соответствие состояний")
 			.setDesc("Пары AtlasID=код LSS через запятую (например uuid=prone или uuid=exhaustion). Стандартные dnd5e-* работают без настройки.")
 			.addText((t) =>
@@ -4122,7 +5468,7 @@ const roomCodeSetting = new Setting(containerEl)
 			table.style.borderCollapse = "collapse";
 			table.style.fontSize = "12px";
 			const headerRow = table.createEl("thead").createEl("tr");
-			for (const text of ["Персонаж LSS", "Токен Atlas", "Статблок", "Крит", "Действия"]) {
+			for (const text of ["Персонаж LSS", "Токен Atlas", "Статблок", "Рес.", "Монеты", "Карта", "Портрет", "Крит", "Действия"]) {
 				const th = headerRow.createEl("th", { text });
 				th.style.textAlign = "left";
 				th.style.padding = "4px 6px";
@@ -4164,6 +5510,23 @@ const roomCodeSetting = new Setting(containerEl)
 				statblockCell.textContent = link ? (link.statblockPath ?? token?.statblockPath ?? "—") : "—";
 				statblockCell.style.wordBreak = "break-word";
 
+				for (const [key, title] of [
+					["resources", "Синхронизировать ресурсы"],
+					["coins", "Синхронизировать монеты"],
+					["sheet", "Синхронизировать карточку"],
+					["portrait", "Синхронизировать портрет"],
+				] as const) {
+					const cell = addCell();
+					const cb = cell.createEl("input");
+					cb.type = "checkbox";
+					cb.checked = link ? this.plugin.getLinkSync(characterId, key) : false;
+					cb.disabled = !link;
+					cb.title = `${title} (индивидуально; наследует глобальную настройку)`;
+					cb.addEventListener("change", () => {
+						this.plugin.setLinkSync(characterId, key, cb.checked);
+					});
+				}
+
 				const critCell = addCell();
 				const critSelect = critCell.createEl("select");
 				for (const [value, label] of [["20", "20"], ["19", "19–20"], ["18", "18–20"]] as const) {
@@ -4177,6 +5540,9 @@ const roomCodeSetting = new Setting(containerEl)
 				});
 
 				const actionsCell = addCell();
+				const rollBtn = actionsCell.createEl("button", { text: "Броски…" });
+				rollBtn.style.marginRight = "4px";
+				rollBtn.addEventListener("click", () => this.plugin.openLssRollPanel(characterId));
 				const linkBtn = actionsCell.createEl("button", { text: "Связать с выбранным" });
 				linkBtn.style.marginRight = "4px";
 				linkBtn.addEventListener("click", () => {
@@ -4234,6 +5600,12 @@ const roomCodeSetting = new Setting(containerEl)
 						.join("\n");
 					void navigator.clipboard.writeText(text);
 					new Notice(`Лог скопирован: ${last100.length} строк`);
+				}),
+			)
+			.addButton((b) =>
+				b.setButtonText("Экспортировать лог")
+				.onClick(() => {
+					void this.plugin.exportLogToFile();
 				}),
 			)
 			.addButton((b) =>

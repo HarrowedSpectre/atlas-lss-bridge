@@ -1,25 +1,26 @@
 {
-	"name": "lss-atlas-bridge",
-	"version": "0.4.0",
-	"description": "LSS (Vortex) → AtlasVTT roll bridge for Obsidian (external rolls, AoE, healing)",
-	"main": "main.js",
-	"scripts": {
-		"build": "node esbuild.config.mjs",
-		"typecheck": "tsc --noEmit"
-	},
-	"keywords": [
-		"obsidian",
-		"atlas",
-		"vtt",
-		"longstoryshort",
-		"dnd"
-	],
-	"license": "MIT",
-	"devDependencies": {
-		"@types/node": "^22.0.0",
-		"builtin-modules": "^3.3.0",
-		"esbuild": "^0.21.5",
-		"obsidian": "latest",
-		"typescript": "^5.5.0"
-	}
+  "name": "lss-atlas-bridge",
+  "version": "0.5.0",
+  "description": "LSS (Vortex) → AtlasVTT roll bridge for Obsidian (external rolls, AoE, healing)",
+  "main": "main.js",
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "obsidian",
+    "atlas",
+    "vtt",
+    "longstoryshort",
+    "dnd"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^3.3.0",
+    "esbuild": "^0.21.5",
+    "obsidian": "latest",
+    "typescript": "^5.5.0"
+  }
 }
