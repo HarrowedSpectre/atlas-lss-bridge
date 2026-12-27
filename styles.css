@@ -87,3 +87,140 @@
 	fill: var(--text-muted);
 	stroke: currentColor;
 }
+
+/* Таблица связей персонажей: расширяем окно настроек, пока открыта эта вкладка */
+.modal.mod-settings:has(.lss-links-table-wrap) {
+	width: min(1250px, 96vw);
+	max-width: 96vw;
+}
+
+.lss-links-table-wrap {
+	overflow-x: auto;
+	margin-bottom: 10px;
+}
+
+.lss-links-table {
+	width: 100%;
+	min-width: 760px;
+	border-collapse: collapse;
+	font-size: 12px;
+}
+
+.lss-links-table th,
+.lss-links-table td {
+	padding: 5px 6px;
+	border-bottom: 1px solid var(--background-modifier-border);
+	vertical-align: top;
+	text-align: left;
+}
+
+.lss-links-table th {
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.lss-links-table th:nth-child(1) { width: 12%; }
+.lss-links-table th:nth-child(2) { width: 15%; }
+.lss-links-table th:nth-child(3) { width: 17%; }
+.lss-links-table th:nth-child(4),
+.lss-links-table th:nth-child(5),
+.lss-links-table th:nth-child(6),
+.lss-links-table th:nth-child(7) { width: 48px; text-align: center; }
+.lss-links-table th:nth-child(8) { width: 104px; min-width: 104px; }
+.lss-links-table th:nth-child(9) { width: 190px; }
+
+.lss-links-table td:nth-child(4),
+.lss-links-table td:nth-child(5),
+.lss-links-table td:nth-child(6),
+.lss-links-table td:nth-child(7) { text-align: center; }
+
+.lss-links-table td:nth-child(1),
+.lss-links-table td:nth-child(2),
+.lss-links-table td:nth-child(3) {
+	overflow-wrap: anywhere;
+}
+
+.lss-links-muted {
+	color: var(--text-muted);
+	font-size: 11px;
+}
+
+.lss-links-error {
+	color: var(--text-error);
+}
+
+.lss-links-error-id {
+	color: var(--text-error);
+}
+
+.lss-links-crit-select {
+	width: 96px;
+	min-width: 96px;
+	font-size: 12px;
+}
+
+.lss-links-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+.lss-links-actions button {
+	margin: 0;
+	padding: 2px 8px;
+	height: auto;
+	font-size: 11px;
+	white-space: nowrap;
+}
+
+/* Форма обратной связи */
+.lss-feedback-modal {
+	min-width: min(560px, 90vw);
+}
+
+.lss-feedback-intro {
+	margin: 0 0 12px;
+	color: var(--text-muted);
+}
+
+.lss-feedback-modal .lss-feedback-field {
+	flex-direction: column;
+	align-items: stretch;
+	gap: 4px;
+}
+
+.lss-feedback-modal .lss-feedback-field .setting-item-control {
+	width: 100%;
+	justify-content: flex-start;
+}
+
+.lss-feedback-input {
+	width: 100%;
+	box-sizing: border-box;
+}
+
+.lss-feedback-modal textarea.lss-feedback-input {
+	min-height: 90px;
+	resize: vertical;
+	font-family: var(--font-interface);
+}
+
+.lss-feedback-environment {
+	margin: 8px 0 12px;
+}
+
+.lss-feedback-environment pre {
+	margin: 6px 0 0;
+	padding: 8px;
+	border-radius: 6px;
+	background: var(--background-secondary);
+	font-size: 12px;
+	white-space: pre-wrap;
+}
+
+.lss-feedback-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	margin-top: 12px;
+}

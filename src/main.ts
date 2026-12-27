@@ -8,6 +8,7 @@ import {
 	targetCountFromCard,
 	temporaryHpFromSpellCard,
 } from "./helpers";
+import { FeedbackModal } from "./feedbackModal";
 
 const API_BASE = "https://api.longstoryshort.app";
 const AUTH_URL = "https://longstoryshort.app/oauth/authorize/";
@@ -5460,20 +5461,11 @@ const roomCodeSetting = new Setting(containerEl)
 			empty.style.color = "var(--text-muted)";
 			empty.style.fontSize = "12px";
 		} else {
-			const tableWrap = containerEl.createDiv();
-			tableWrap.style.overflowX = "auto";
-			tableWrap.style.marginBottom = "10px";
-			const table = tableWrap.createEl("table");
-			table.style.width = "100%";
-			table.style.borderCollapse = "collapse";
-			table.style.fontSize = "12px";
+			const tableWrap = containerEl.createDiv({ cls: "lss-links-table-wrap" });
+			const table = tableWrap.createEl("table", { cls: "lss-links-table" });
 			const headerRow = table.createEl("thead").createEl("tr");
 			for (const text of ["Персонаж LSS", "Токен Atlas", "Статблок", "Рес.", "Монеты", "Карта", "Портрет", "Крит", "Действия"]) {
-				const th = headerRow.createEl("th", { text });
-				th.style.textAlign = "left";
-				th.style.padding = "4px 6px";
-				th.style.borderBottom = "1px solid var(--background-modifier-border)";
-				th.style.whiteSpace = "nowrap";
+				headerRow.createEl("th", { text });
 			}
 			const tbody = table.createEl("tbody");
 			for (const characterId of characterIds) {
@@ -5482,33 +5474,37 @@ const roomCodeSetting = new Setting(containerEl)
 				const name = this.plugin.getCharacterName(characterId);
 				const critThreshold = this.plugin.getCritThreshold(characterId);
 				const tr = tbody.createEl("tr");
-				const addCell = () => {
-					const td = tr.createEl("td");
-					td.style.padding = "4px 6px";
-					td.style.borderBottom = "1px solid var(--background-modifier-border)";
-					td.style.verticalAlign = "top";
-					return td;
-				};
+				const addCell = () => tr.createEl("td");
 
 				const nameCell = addCell();
 				nameCell.createEl("div", { text: name });
-				const idEl = nameCell.createEl("div", { text: characterId });
-				idEl.style.color = "var(--text-muted)";
-				idEl.style.fontSize = "11px";
+				nameCell.createEl("div", { text: characterId, cls: "lss-links-muted" });
 
 				const tokenCell = addCell();
 				if (!link) {
-					tokenCell.textContent = "не связан";
+					tokenCell.createEl("div", { text: "не связан", cls: "lss-links-muted" });
 				} else if (token) {
-					tokenCell.textContent = `${token.name ?? "?"} [${link.tokenId}]`;
+					tokenCell.createEl("div", { text: token.name ?? "?" });
+					tokenCell.createEl("div", { text: link.tokenId, cls: "lss-links-muted", attr: { title: link.tokenId } });
 				} else {
-					tokenCell.textContent = `не найден [${link.tokenId}] (сирота)`;
-					tokenCell.style.color = "var(--text-error)";
+					tokenCell.createEl("div", { text: "не найден", cls: "lss-links-error" });
+					tokenCell.createEl("div", {
+						text: `${link.tokenId} (сирота)`,
+						cls: "lss-links-muted lss-links-error-id",
+						attr: { title: link.tokenId },
+					});
 				}
 
 				const statblockCell = addCell();
-				statblockCell.textContent = link ? (link.statblockPath ?? token?.statblockPath ?? "—") : "—";
-				statblockCell.style.wordBreak = "break-word";
+				const statblockPath = link ? (link.statblockPath ?? token?.statblockPath ?? "") : "";
+				if (statblockPath) {
+					const statblockName = statblockPath.split(/[\\/]/).pop() || statblockPath;
+					const statblockEl = statblockCell.createEl("div", { text: statblockName });
+					statblockEl.title = statblockPath;
+					statblockCell.title = statblockPath;
+				} else {
+					statblockCell.textContent = "—";
+				}
 
 				for (const [key, title] of [
 					["resources", "Синхронизировать ресурсы"],
@@ -5528,7 +5524,7 @@ const roomCodeSetting = new Setting(containerEl)
 				}
 
 				const critCell = addCell();
-				const critSelect = critCell.createEl("select");
+				const critSelect = critCell.createEl("select", { cls: "lss-links-crit-select" });
 				for (const [value, label] of [["20", "20"], ["19", "19–20"], ["18", "18–20"]] as const) {
 					const opt = critSelect.createEl("option", { text: label });
 					opt.value = value;
@@ -5540,11 +5536,10 @@ const roomCodeSetting = new Setting(containerEl)
 				});
 
 				const actionsCell = addCell();
-				const rollBtn = actionsCell.createEl("button", { text: "Броски…" });
-				rollBtn.style.marginRight = "4px";
+				const actions = actionsCell.createDiv({ cls: "lss-links-actions" });
+				const rollBtn = actions.createEl("button", { text: "Броски…" });
 				rollBtn.addEventListener("click", () => this.plugin.openLssRollPanel(characterId));
-				const linkBtn = actionsCell.createEl("button", { text: "Связать с выбранным" });
-				linkBtn.style.marginRight = "4px";
+				const linkBtn = actions.createEl("button", { text: "Связать с выбранным" });
 				linkBtn.addEventListener("click", () => {
 					const selected = this.plugin.getSelectedAtlasTokens();
 					if (selected.length !== 1) {
@@ -5557,7 +5552,7 @@ const roomCodeSetting = new Setting(containerEl)
 					}
 					if (this.plugin.linkCharacterToToken(characterId, selected[0])) this.display();
 				});
-				const unlinkBtn = actionsCell.createEl("button", { text: "Отвязать" });
+				const unlinkBtn = actions.createEl("button", { text: "Отвязать" });
 				unlinkBtn.disabled = !link;
 				unlinkBtn.addEventListener("click", () => {
 					if (!link) return;
@@ -5566,6 +5561,21 @@ const roomCodeSetting = new Setting(containerEl)
 				});
 			}
 		}
+
+		new Setting(containerEl)
+			.setName("Обратная связь")
+			.setHeading();
+
+		new Setting(containerEl)
+			.setName("Сообщить об ошибке или предложить улучшение")
+			.setDesc(
+				"Откроет страницу создания обращения в GitHub (HarrowedSpectre/atlas-lss-bridge) с заполненным текстом. Ошибка получает метку bug, запрос на улучшение — enhancement.",
+			)
+			.addButton((b) =>
+				b.setButtonText("Обратная связь").setCta().onClick(() => {
+					new FeedbackModal(this.app, this.plugin.manifest).open();
+				}),
+			);
 
 		new Setting(containerEl)
 			.setName("Журнал работы")
