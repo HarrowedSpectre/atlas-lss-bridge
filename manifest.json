@@ -1,7 +1,7 @@
 {
   "id": "lss-atlas-bridge",
   "name": "LSS → Atlas Bridge",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "minAppVersion": "1.8.7",
   "description": "Мост LSS → AtlasVTT: внешние броски, AoE и лечение через Atlas Combat Companion, синхронизация HP, состояний, истощения, ячеек заклинаний, карточки, портрета, ресурсов и монет, индивидуальные переключатели и диагностика.",
   "author": "HarrowedSpectre",

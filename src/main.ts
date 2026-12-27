@@ -143,13 +143,13 @@ const DEFAULT_SETTINGS: LSSSettings = {
 	aoeDcDefault: 15,
 	rollExecutorId: "",
 	hpLinks: {},
-	hpSyncLssToAtlas: true,
-	hpSyncAtlasToLss: true,
-	syncConditions: true,
-	syncSpellSlots: true,
+	hpSyncLssToAtlas: false,
+	hpSyncAtlasToLss: false,
+	syncConditions: false,
+	syncSpellSlots: false,
 	syncSheetData: false,
 	syncPortrait: false,
-	syncResources: true,
+	syncResources: false,
 	conditionMap: {},
 	critRanges: {},
 };
@@ -5365,45 +5365,6 @@ const roomCodeSetting = new Setting(containerEl)
 			);
 
 		new Setting(extraSyncEl)
-			.setName("Синхронизировать карточку персонажа (LSS → Atlas)")
-			.setDesc("Записывает в статблок Atlas КД (ac), характеристики (stats), спасброски (save) и навыки (skillsaves) из снимка LSS.")
-			.addToggle((t) =>
-				t
-					.setValue(this.plugin.settings.syncSheetData)
-					.onChange(async (v) => {
-						this.plugin.settings.syncSheetData = v;
-						await this.plugin.saveSettings();
-						this.plugin.log(`карточка: LSS → Atlas ${v ? "включена" : "выключена"}`);
-					}),
-			);
-
-		new Setting(extraSyncEl)
-			.setName("Синхронизировать портрет из LSS")
-			.setDesc("Сохраняет аватар из снимка LSS в хранилище и устанавливает его изображением связанного токена Atlas.")
-			.addToggle((t) =>
-				t
-					.setValue(this.plugin.settings.syncPortrait)
-					.onChange(async (v) => {
-						this.plugin.settings.syncPortrait = v;
-						await this.plugin.saveSettings();
-						this.plugin.log(`портрет: LSS → Atlas ${v ? "включён" : "выключен"}`);
-					}),
-			);
-
-		new Setting(extraSyncEl)
-			.setName("Синхронизировать ресурсы и монеты (LSS ↔ Atlas)")
-			.setDesc("Переносит пользовательские ресурсы LSS в счётчики lss_resources статблока Atlas (с обратной синхронизацией) и монеты из LSS в поле lss_coins.")
-			.addToggle((t) =>
-				t
-					.setValue(this.plugin.settings.syncResources)
-					.onChange(async (v) => {
-						this.plugin.settings.syncResources = v;
-						await this.plugin.saveSettings();
-						this.plugin.log(`ресурсы и монеты: синхронизация ${v ? "включена" : "выключена"}`);
-					}),
-			);
-
-		new Setting(extraSyncEl)
 			.setName("Синхронизировать состояния")
 			.setDesc("Состояния токенов Atlas и листа LSS (стандартные dnd5e-* сопоставляются автоматически).")
 			.addToggle((t) =>
@@ -5506,18 +5467,18 @@ const roomCodeSetting = new Setting(containerEl)
 					statblockCell.textContent = "—";
 				}
 
-				for (const [key, title] of [
-					["resources", "Синхронизировать ресурсы"],
-					["coins", "Синхронизировать монеты"],
-					["sheet", "Синхронизировать карточку"],
-					["portrait", "Синхронизировать портрет"],
+				for (const [key, title, hint] of [
+					["resources", "Синхронизировать ресурсы", "индивидуально для персонажа"],
+					["coins", "Синхронизировать монеты", "индивидуально для персонажа"],
+					["sheet", "Синхронизировать карточку", "индивидуально для персонажа"],
+					["portrait", "Синхронизировать портрет", "индивидуально для персонажа"],
 				] as const) {
 					const cell = addCell();
 					const cb = cell.createEl("input");
 					cb.type = "checkbox";
 					cb.checked = link ? this.plugin.getLinkSync(characterId, key) : false;
 					cb.disabled = !link;
-					cb.title = `${title} (индивидуально; наследует глобальную настройку)`;
+					cb.title = `${title} (${hint})`;
 					cb.addEventListener("change", () => {
 						this.plugin.setLinkSync(characterId, key, cb.checked);
 					});
