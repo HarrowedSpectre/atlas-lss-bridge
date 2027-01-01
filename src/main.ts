@@ -458,6 +458,52 @@ function getAtlasTableChat(app: App): AtlasTableChat | null {
 	return null;
 }
 
+/** Публичный API Atlas (0.4+): окно обновлений (companions.signIn) и разбор кубиков (dice.rolls). */
+interface AtlasCompanionNote {
+	version: string;
+	date?: string;
+	title?: string;
+	markdown: string;
+}
+interface AtlasCompanionSignIn {
+	id: string;
+	repository: string;
+	needsApi: { major: number; minor: number };
+	notes: readonly AtlasCompanionNote[];
+}
+interface AtlasPublicApi {
+	apiVersion?: string;
+	atlasVersion?: string;
+	companions?: { signIn(companion: AtlasCompanionSignIn): () => void };
+	dice?: {
+		rolls(text: string): ReadonlyArray<{ readonly text: string; readonly formula: string | null }>;
+	};
+}
+
+function getAtlasPublicApi(app: App): AtlasPublicApi | null {
+	try {
+		const apis = (app as unknown as { plugins?: { plugins?: Record<string, unknown> } })
+			.plugins?.plugins;
+		const atlas = apis?.["atlas-vtt"] as { api?: AtlasPublicApi } | undefined;
+		if (atlas && atlas.api) return atlas.api;
+	} catch {
+		/* ignore */
+	}
+	return null;
+}
+
+const ATLAS_NEEDS_API = { major: 0, minor: 4 };
+const ATLAS_RELEASE_NOTES: AtlasCompanionNote[] = [
+	{ version: "0.5.3", date: "2027-01-01", markdown: "Версия 0.5.3.\n\n- Регистрация в окне обновлений Atlas (Update Hub): `api.companions.signIn` с заметками релизов до установленной версии.\n- Обработка событий жизненного цикла Atlas: `atlas-vtt:api-ready` / `atlas-vtt:api-unload` (перерегистрация в Update Hub и пересканирование сцен)." },
+	{ version: "0.5.2", date: "2026-12-27", markdown: "Версия 0.5.2.\n\n- В «Дополнительных синхронизациях» убраны дублирующие общие тумблеры карточки, портрета, ресурсов и монет — они настраиваются по персонажу в таблице связей.\n- Все переключатели синхронизации по умолчанию выключены." },
+	{ version: "0.5.1", date: "2026-12-27", markdown: "Версия 0.5.1.\n\n- Добавлена форма обратной связи в настройках: ошибка открывает GitHub Issue с меткой `bug`, запрос на улучшение — с меткой `enhancement`.\n- Сведения об окружении в обращении можно отключать; в них добавлена проверка версии Atlas VTT.\n- Таблица связей персонажей стала шире и компактнее: окно настроек расширяется под таблицу, статблок показывается именем файла с полным путём в подсказке, кнопки действий не сжимаются.\n- Исправлено отображение чисел в закрытом списке «Крит» (`20`, `19–20`, `18–20`)." },
+	{ version: "0.5.0", date: "2026-12-25", markdown: "Релиз 0.5.0: синхронизация пользовательских ресурсов LSS ↔ Atlas (lss_resources) и монет LSS → Atlas (lss_coins), карточки персонажа и портрета, индивидуальные переключатели по персонажу, диагностика (статус-бар, проверка синхронизации, экспорт журнала), передача в CC-ru типов урона по частям, временных HP и оплаты заклинаний, улучшения SSE/внешних бросков, тесты. Совместим с Atlas Combat Companion (RU) 0.3.3." },
+	{ version: "0.4.0", date: "2026-12-23", markdown: "## LSS → Atlas Bridge v0.4.0\r\n\r\n- Двусторонняя синхронизация HP и временных HP с независимыми тумблерами **HP LSS → Atlas** и **HP Atlas → LSS**.\r\n- Синхронизация состояний и истощения в обе стороны.\r\n- Односторонняя синхронизация ячеек заклинаний **LSS → Atlas Statblock** (`cast_level.used`).\r\n- Таблица связей персонажей LSS с токенами и статблоками Atlas.\r\n- Единый журнал применения: персонаж, токен, было → стало, источник, `requestId`." },
+	{ version: "0.3.1", date: "2026-12-17", markdown: "v0.3.1: settings polish — empty ext_room_id, autoconnect default off, connection section moved under room code, copy log button (last 100 events)" },
+	{ version: "0.3.0", date: "2026-12-16", markdown: "**LSS → Atlas Bridge 0.3.0**\n\n- Внешние броски (rollExecutor): мост выполняет броски LSS костями Atlas и возвращает грани в лист — итог листа и кубики на карте совпадают.\n- Синхронизация визуала костей Atlas с фактическими бросками LSS (атаки, заклинания, преимущество/помеха без дублей).\n- Критические попадания: определяется по isCritHit, карточка CC помечается как критическая.\n- Массовое лечение (Множественное лечащее слово, Молебен лечения): выбор до 6 целей в CC.\n- Режим отображения зафиксирован на «Внешние броски» (прочие скрыты).\n- Список персонажей (roster) — каждое имя на новой строке." },
+	{ version: "0.2.0", date: "2026-12-16", markdown: "## Изменения в 0.2.0\n\n### AoE-заклинания из LSS\n— `spellToAoe(name)` распознаёт «Огненный шар» (круг 20 футов, спас ЛОВ, 8d6 огнём) и «Конус холода» (конус 60 футов, спас ТЕЛ, 8d8 холодом).\n— В `onSpellCast` AoE передаётся в **Atlas Combat Companion** через `receiveFromBridge` (поля `aoe`, `shape`, `size`, `save`, `dc`, `damage`, `type`, `half`, `bridgeDmg`, `bridgeSave`).\n— `bridgeSave` учитывает режим: `true` для Оба/LSS, `false` для Atlas.\n\n### Спасброски и DC\n— Настройка `settings.aoeDc` (по нормализованному имени заклинания) с фолбэком `settings.aoeDcDefault` (по умолчанию 15).\n— Ручной спасбросок игрока из LSS перехватывается в `onRoll` и передаётся в CC через `cc.applyAoESave({ attacker, total, dc })`.\n\n### Прочее\n— Атаки: нативная атака Atlas в режиме «Только Atlas» (`nativeAtlasAttack`); урон/лечение отдельными вызовами.\n\n## Установка\nСм. [README](https://github.com/HarrowedSpectre/atlas-lss-bridge#readme). Собранный `main.js` копируется в `.obsidian/plugins/lss-atlas-bridge/`." },
+];
+
 /** Минимальный интерфейс внутреннего DiceTool Atlas (view.serviceManager…getDiceTool()) */
 interface AtlasDiceTool {
 	rollDice(
@@ -873,6 +919,40 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	private mismatchQueue: HpMismatchItem[] = [];
 	private mismatchModalOpen = false;
 	private reconcileInFlight = false;
+	private atlasUpdatesOff: (() => void) | null = null;
+
+	/** Регистрация плагина в окне обновлений Atlas (companions.signIn). */
+	private bindAtlasCompanions(api: AtlasPublicApi | null): void {
+		try {
+			if (this.atlasUpdatesOff) {
+				try {
+					this.atlasUpdatesOff();
+				} catch {
+					/* ignore */
+				}
+				this.atlasUpdatesOff = null;
+			}
+			if (!api || !api.companions || typeof api.companions.signIn !== "function") return;
+			this.atlasUpdatesOff = api.companions.signIn({
+				id: this.manifest.id,
+				repository: "HarrowedSpectre/atlas-lss-bridge",
+				needsApi: ATLAS_NEEDS_API,
+				notes: ATLAS_RELEASE_NOTES,
+			});
+		} catch (e) {
+			console.warn("[LSS-Atlas] companions.signIn", e);
+		}
+	}
+
+	private onAtlasApiReady(): void {
+		this.bindAtlasCompanions(getAtlasPublicApi(this.app));
+		this.scanAtlasViews();
+	}
+
+	private onAtlasApiUnload(): void {
+		this.bindAtlasCompanions(null);
+		this.scanAtlasViews();
+	}
 
 	/** Добавить строку во внутренний лог (и продублировать в консоль для отладки). */
 	log(text: string) {
@@ -948,6 +1028,9 @@ export default class LssAtlasBridgePlugin extends Plugin {
 		// Сканирование Atlas-вью: подписки на стор, новые вкладки, временные HP CC.
 		this.registerInterval(window.setInterval(() => this.scanAtlasViews(), 1500));
 		this.registerEvent(this.app.workspace.on("layout-change", () => this.scanAtlasViews()));
+		this.registerEvent(this.app.workspace.on("atlas-vtt:api-ready" as never, () => this.onAtlasApiReady()));
+		this.registerEvent(this.app.workspace.on("atlas-vtt:api-unload" as never, () => this.onAtlasApiUnload()));
+		this.app.workspace.onLayoutReady(() => this.onAtlasApiReady());
 		this.registerEvent(
 			this.app.metadataCache.on("changed", (file, _data, cache) => {
 				const fm = cache?.frontmatter as Record<string, unknown> | undefined;
@@ -969,6 +1052,7 @@ export default class LssAtlasBridgePlugin extends Plugin {
 	}
 
 	onunload() {
+		this.bindAtlasCompanions(null);
 		this.disposeHpSync();
 		this.disconnect();
 		this.statusBarEl?.remove();
